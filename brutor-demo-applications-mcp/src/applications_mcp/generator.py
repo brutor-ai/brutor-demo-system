@@ -10,7 +10,7 @@ Affordability is sampled jointly, not field by field: each application first dra
 target affordability class (comfortable / tight / unaffordable, weights
 `CLASS_WEIGHTS`), its amount and its term, and then an income plus expense and debt
 ratios that place the annuity installment inside that class's band under the real
-policy in `brutor-demo-affordability-skill/scripts/affordability.py` (9.5 percent
+policy in `brutor-demo-affordability-skill/affordability-check/scripts/affordability.py` (9.5 percent
 annuity; DTI after <= 0.35 and disposable >= 600 is comfortable; DTI <= 0.45 and
 disposable >= 300 is tight; anything else is unaffordable). `classify()` below mirrors
 that policy so the generator can verify the class after rounding; the test suite runs
@@ -283,6 +283,7 @@ def build_application(seq: int, seed: int, received_at: datetime) -> dict[str, A
         "monthly_income_eur": income,
         "monthly_expenses_eur": expenses,
         "existing_debt_monthly_eur": existing_debt,
+        "version": 1,
         "status": "received",
         "recommendation": None,
         "notes": [],

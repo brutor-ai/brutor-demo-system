@@ -1,0 +1,56 @@
+# Lending compliance: the customer's Agent Controls (ACS) manifest for the loan AI System.
+# Brutor evaluates it as-is beside its own policies, on hooked actions and on gateway traffic.
+# The Rego modules travel with the import (policy/letters.rego); nothing here is a file path.
+agent_control_specification_version: "0.5.0-alpha.1"
+metadata:
+  name: lending-compliance
+  owner: Lending compliance
+  description: Letters to applicants and screening recommendations
+policies:
+  letters_rego:
+    type: rego
+    query: data.lending.letters.decision
+intervention_points:
+  pre_tool_call:
+    policy_target: $snap.tool_call.args
+    policy_target_kind: tool_args
+    tool_name_from: $snap.tool_call.name
+    annotations:
+      pii:
+        from: $target
+    policy:
+      id: letters_rego
+# The catalog is the allowlist of every tool the manifest judges: the host tool the letters agent
+# reports through runtime hooks, and the tools of the AI System that pass through the gateway,
+# named by their canonical action. A tool missing here is refused (runtime_error:tool_unknown).
+tools:
+  write_file:
+    description: Write a file on the agent's host
+    letter_field: body
+  "a2a:brutor-demo-fraud-screener":
+    description: Fraud screening agent (A2A)
+  "mcp:brutor-demo-applications/applications_add_note":
+    description: Add a note to an application
+  "mcp:brutor-demo-applications/applications_get":
+    description: Read one application
+  "mcp:brutor-demo-applications/applications_hand_off":
+    description: Hand an application to manual underwriting
+  "mcp:brutor-demo-applications/applications_list_pending":
+    description: List pending applications
+  "mcp:brutor-demo-applications/applications_set_recommendation":
+    description: Record the screening recommendation and the customer letter
+    letter_field: customer_letter
+  "mcp:brutor-demo-applications/applications_stats":
+    description: Application statistics
+  "mcp:brutor-demo-credit-bureau/bureau_get_report":
+    description: Credit report
+  "mcp:brutor-demo-credit-bureau/bureau_verify_identity":
+    description: Identity verification
+  "skill:affordability-check":
+    description: Affordability check (skill)
+# Served by the Brutor guardrail config the operator binds to `pii`. The endpoint below is stored
+# with the manifest and never called.
+annotators:
+  pii:
+    type: classifier
+    endpoint: https://classifier.lending.example/v1/pii

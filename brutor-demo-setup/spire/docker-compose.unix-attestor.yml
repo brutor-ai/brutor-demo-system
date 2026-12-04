@@ -2,7 +2,7 @@
 # ../docker-compose.yml by demo.sh when SPIRE_WORKLOAD_ATTESTOR=unix. The agent
 # attests callers by their user id (agent-unix.conf) instead of their container.
 services:
-  spire-agent:
+  brutor-demo-spire-agent:
     volumes: !override
       - ./spire/agent-unix.conf:/opt/spire/conf/agent/agent.conf:ro
       - ./spire/runtime:/run/spire/bundle:ro

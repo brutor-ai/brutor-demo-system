@@ -1,6 +1,7 @@
-"""The screener's credential: a JWT-SVID from the Workload API on its model
-call, fetched once and reused until half its lifetime has passed; no credential
-means no model call (the verdict degrades to llm_unavailable)."""
+"""The screener's bearer credentials: a JWT-SVID from the Workload API on its
+model call (BRUTOR_CREDENTIAL=workload), fetched once and reused until half its
+lifetime has passed; no credential means no model call (the verdict degrades to
+llm_unavailable). The default, its X.509-SVID over mutual TLS, is test_mtls.py."""
 
 import logging
 
@@ -64,8 +65,10 @@ def test_no_svid_means_no_model_call(settings):
     assert v["model_used"] is None and any("llm_unavailable" in r for r in v["reasons"])
 
 
-def test_workload_is_the_default_credential(monkeypatch):
+def test_mtls_is_the_default_credential_and_workload_a_choice(monkeypatch):
     monkeypatch.delenv("BRUTOR_CREDENTIAL", raising=False)
+    assert Settings.from_env().credential == "mtls"
+    monkeypatch.setenv("BRUTOR_CREDENTIAL", "workload")
     assert Settings.from_env().credential == "workload"
     monkeypatch.setenv("BRUTOR_CREDENTIAL", "api_key")
     assert Settings.from_env().credential == "api_key"

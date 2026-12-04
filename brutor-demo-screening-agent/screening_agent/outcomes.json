@@ -30,7 +30,8 @@
         {
           "id": "underwriter_decision_applied",
           "label": "Underwriter-approved decision applied",
-          "expect": {"max_actions": 2, "max_model_calls": 0}
+          "description": "An underwriter approved the held recommendation and the agent applied it as a step of the held run, which closes again with this outcome: the screening, the hold and the applied decision are one run.",
+          "expect": {"requires_capabilities": ["applications_set_recommendation"]}
         },
         {
           "id": "underwriter_hold_renewed",

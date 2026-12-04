@@ -18,7 +18,7 @@ from typing import Any
 
 log = logging.getLogger("applications_mcp.store")
 
-STORE_VERSION = 1
+STORE_VERSION = 2
 FILE_NAME = "applications.json"
 
 

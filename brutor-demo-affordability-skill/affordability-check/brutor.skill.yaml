@@ -1,0 +1,8 @@
+format: brutor.skill/1
+version: "1.0.0"
+disclosure_mode: progressive
+risk_classes:
+  - read_only
+  - idempotent
+gateway:
+  tags: [credit, affordability, policy, deterministic, borealis-demo]

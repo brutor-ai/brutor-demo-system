@@ -13,11 +13,18 @@ can read and a change to it is a published version, not an edit in application
 code.
 
 ```
-SKILL.md                     what the skill does, inputs, outputs, workflow
-scripts/affordability.py     the policy script (Python standard library only)
-references/policy.md         the policy the script implements, for humans
+affordability-check/         the Agent Skills directory (its name is the skill's name)
+  SKILL.md                   the six specification fields, then the instructions
+  brutor.skill.yaml          the product's settings: version, disclosure mode, risk classes, gateway tags
+  scripts/affordability.py   the policy script (Python standard library only)
+  references/policy.md       the policy the script implements, for humans
 tests/test_affordability.py  runs the script as a subprocess with stdin
 ```
+
+`SKILL.md` carries exactly the specification's frontmatter (`name`, `description`,
+`license`, `compatibility` as a string, `metadata` as a string map, `allowed-tools`
+as a space-separated string) and nothing else; the skill directory is named after
+the skill, as the specification requires.
 
 ## How it fits the system
 
@@ -42,13 +49,13 @@ The script needs no dependencies:
 ```bash
 echo '{"input_params": {"monthly_income_eur": 4200, "monthly_expenses_eur": 1900,
   "existing_debt_monthly_eur": 250, "requested_amount_eur": 12000, "term_months": 48}}' \
-  | python3 scripts/affordability.py
+  | python3 affordability-check/scripts/affordability.py
 ```
 
 or, for shells where piping is awkward:
 
 ```bash
-SKILL_INPUT='{"input_params": {...}}' python3 scripts/affordability.py
+SKILL_INPUT='{"input_params": {...}}' python3 affordability-check/scripts/affordability.py
 ```
 
 Output:
@@ -72,10 +79,10 @@ python3 -m pytest tests/
 
 There is no git source for skills here: the skill runner only accepts
 code through the admin API. `brutor-demo-setup/setup.py` step 7 uploads
-`SKILL.md`, the script (sandbox mode) and the reference through
+the `SKILL.md` body, the sidecar settings, the script (sandbox mode) and the reference through
 `/v1/admin/agent-skills`, validates and publishes it, and binds it to the
 Brutor Demo System group. The gateway matches `script` by exact filename
-(`affordability.py`); the markdown link in `SKILL.md` is for the model and for
+(`affordability.py`); the API takes the body of `SKILL.md` without its frontmatter, so setup splits it off and sends the fields and the sidecar's settings as API fields; the markdown link in `SKILL.md` is for the model and for
 people.
 
 ## Gateway contracts it relies on

@@ -1,0 +1,5 @@
+# NuGet packages staged by demo.sh for the image build (Brutor.RuntimeHooks, Brutor.AgentAuth,
+# Brutor.AgentAuth.Spiffe) until they are on nuget.org. Never committed: the runtime hooks
+# package is licensed for the Enterprise Edition.
+*
+!.gitignore

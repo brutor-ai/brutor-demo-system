@@ -1,7 +1,9 @@
+import json
+
 import pytest
 
 from screening_agent.approvals import PendingApprovals
-from screening_agent.gateway import GatewayError
+from screening_agent.gateway import GatewayError, HeldRun
 from screening_agent.graph import NODE_MAP, NODES, STEP_ORDER, process_application
 from screening_agent.prompts import DISCLOSURE
 from screening_agent.scheduler import RetryTracker, Scheduler
@@ -17,13 +19,20 @@ def _run(settings, fake, tmp_path):
     return gw, store, result
 
 
-def _assert_single_run(fake, run_id, *, close_attempts=1):
-    """Every governed call shares the run id; only the last call(s) carry the close.
+def _assert_single_run(fake, result, *, close_attempts=1):
+    """The run was opened with POST /v1/runs before its first call; every
+    governed call joined it by echoing the handle the previous answer returned
+    (the opening's for the first); only the last call(s) carry the close.
     close_attempts=2 covers the approval hold: the held call carried the close
     header, answered 202, and the note that follows closes the run instead."""
     calls = [c for c in fake.calls if c.kind in ("llm", "mcp", "a2a")]
     assert calls, "no gateway calls recorded"
-    assert {c.run_id for c in calls} == {run_id}, "all calls of a run share the run id"
+    assert result.root and {c.root for c in calls} == {result.root}, "all calls of a run join the one run"
+    [opening] = fake.calls_of("run_open")
+    assert opening.root == result.root and fake.calls.index(opening) < fake.calls.index(calls[0])
+    assert all(c.continuity == "handle" for c in calls)
+    assert [c.run_id for c in calls] == fake.issued[result.root][: len(calls)], "each call echoes the latest handle"
+    assert len({c.run_id for c in calls}) == len(calls), "a fresh handle on every answer"
     assert all(c.headers["x-tenant-id"] == "default" for c in calls)
     assert all("traceparent" in c.headers for c in calls)
     for c in calls[:-close_attempts]:
@@ -38,7 +47,7 @@ def test_happy_path_one_run_eight_steps(settings, fake, tmp_path):
     gw, store, result = _run(settings, fake, tmp_path)
     assert result.state == "completed" and result.outcome == "application_processed.loan_approved"
     assert result.run_id.startswith("bds-APP-20260923-001-") and len(result.run_id) <= 128
-    calls, last = _assert_single_run(fake, result.run_id)
+    calls, last = _assert_single_run(fake, result)
     # steps are phases: exactly 3 distinct ids, in order gather, assess, decide
     steps = [c.headers["x-brutor-step-id"] for c in calls]
     assert steps == EXPECTED_STEPS == ["gather"] * 4 + ["assess"] * 2 + ["decide"] * 2
@@ -113,7 +122,7 @@ def test_approval_hold_escalates_and_persists(settings, fake, tmp_path):
     gw, store, result = _run(settings, fake, tmp_path)
     assert result.state == "completed" and result.outcome == "application_processed.held_for_underwriter"
     assert result.approval_id == "apr-0001"
-    calls, last = _assert_single_run(fake, result.run_id, close_attempts=2)
+    calls, last = _assert_single_run(fake, result, close_attempts=2)
     # 9 calls: 8 steps + the note; the held call has no close header, the note closes the run
     assert len(calls) == 9
     held, note = calls[-2], calls[-1]
@@ -134,6 +143,9 @@ def test_approval_hold_escalates_and_persists(settings, fake, tmp_path):
     assert pending[0]["application_id"] == "APP-20260923-001"
     assert pending[0]["tool_args"] == held.body["params"]["arguments"]
     assert pending[0]["run_id"] == result.run_id
+    # the hold keeps the held run's latest handle (the note's answer) for the approved retry
+    assert pending[0]["run_handle"] == fake.issued[result.root][-1]
+    assert fake.approval_runs["apr-0001"] == result.root
     assert fake.run_ends == []
 
 
@@ -152,8 +164,9 @@ def test_approval_resolved_on_later_tick(settings, fake, tmp_path):
     assert fake.recorded[0]["token"] == "tok-1"
     assert fake.recorded[0]["args"]["amount_eur"] == 30000
     apply_call = [c for c in fake.calls if c.tool == "applications_set_recommendation" and c.headers.get("x-approval-token")][0]
-    assert apply_call.run_id != result.run_id
-    assert apply_call.run_id.startswith("bds-APP-20260923-001-approval-")
+    # the approved retry is a step of the held run, joined by its handle
+    assert apply_call.root == result.root and apply_call.continuity == "handle"
+    assert apply_call.run_id == fake.issued[result.root][len(fake.calls_of_run(result.root)) - 1]
     assert apply_call.headers["x-brutor-step-id"] == "apply_approved_decision"
     assert apply_call.headers["x-brutor-run-end"] == "completed"
     assert apply_call.outcome_id == "application_processed.underwriter_decision_applied"
@@ -167,20 +180,21 @@ def test_policy_block_ends_run_errored(settings, fake, tmp_path):
     gw, store, result = _run(settings, fake, tmp_path)
     assert result.state == "errored" and result.outcome is None and result.blocked_by_policy
     assert "guardrail" in result.error
-    # no LLM answered, so no derived root: nothing to close explicitly
-    assert fake.run_ends == []
+    # the run holds a handle from its opening: it is closed errored explicitly
+    assert fake.run_ends == [{"root": result.root, "body": {"state": "errored"}}]
     assert fake.recorded == [] and fake.notes == []
 
 
-def test_node_error_closes_run_errored_via_derived_root(settings, fake, tmp_path):
+def test_node_error_closes_run_errored_by_its_handle(settings, fake, tmp_path):
     fake.fail_a2a = True
     gw, store, result = _run(settings, fake, tmp_path)
     assert result.state == "errored" and result.outcome is None
     assert "502" in result.error
-    assert fake.run_ends == [{"root": "root-derived-0001", "body": {"state": "errored"}}]
+    assert fake.run_ends == [{"root": result.root, "body": {"state": "errored"}}]
     end_call = fake.calls_of("run_end")[0]
-    assert end_call.headers["x-brutor-run-id"] == result.run_id
-    assert "x-brutor-run-end" not in end_call.headers
+    # POST /v1/runs/{handle}/end with the latest handle: the failed delegation's answer
+    assert end_call.path == f"/v1/runs/{fake.issued[result.root][-1]}/end"
+    assert "x-brutor-run-id" not in end_call.headers and "x-brutor-run-end" not in end_call.headers
     assert fake.recorded == []
 
 
@@ -188,7 +202,7 @@ def test_block_after_llm_closes_errored(settings, fake, tmp_path):
     fake.block_tool = "applications_set_recommendation"
     _, _, result = _run(settings, fake, tmp_path)
     assert result.state == "errored" and result.blocked_by_policy and result.outcome is None
-    assert fake.run_ends == [{"root": "root-derived-0001", "body": {"state": "errored"}}]
+    assert fake.run_ends == [{"root": result.root, "body": {"state": "errored"}}]
 
 
 def test_scheduler_retries_then_skips(settings, fake, tmp_path):
@@ -219,7 +233,9 @@ def test_scheduler_retries_then_skips(settings, fake, tmp_path):
     assert summary["tick_outcome"] == "no_applications_available"
     poll, close = fake.calls[before:]
     assert (poll.tool, close.tool) == ("applications_list_pending", "applications_list_pending")
-    assert poll.run_id == close.run_id and poll.run_id.startswith("bds-tick-")
+    # the tick names its run on the first call, then echoes the handle it got back
+    assert poll.root == close.root and poll.run_id.startswith("bds-tick-") and poll.continuity == "asserted"
+    assert close.run_id == fake.issued[poll.root][0] and close.continuity == "handle"
     assert "x-brutor-run-end" not in poll.headers and poll.outcome_id is None
     assert close.headers["x-brutor-run-end"] == "completed"
     assert close.outcome_id == "no_applications_available"
@@ -238,7 +254,8 @@ def test_scheduler_retries_then_skips(settings, fake, tmp_path):
         assert "x-brutor-run-end" not in page.headers
         assert closing.headers["x-brutor-run-end"] == "completed"
         assert closing.outcome_id == "applications_dispatched"
-    app_runs = [rid for rid in runs if rid.startswith("bds-APP-20260923-001-") and "-giveup-" not in rid]
+    app_runs = [rid for rid, cs in runs.items() if any(c.tool == "applications_get" for c in cs)]
+    assert all(rid.startswith("opened-") for rid in app_runs)
     assert len(app_runs) == 3
     assert all(not any(c.tool == "applications_list_pending" for c in runs[rid]) for rid in app_runs)
     # the tracker persists across restarts
@@ -250,7 +267,7 @@ def test_held_applications_are_excluded_from_the_batch(settings, fake, tmp_path)
     settings.max_per_tick = 2
     store = PendingApprovals(tmp_path)
     for n in range(1, 6):
-        store.add(f"APP-HELD-{n}", f"apr-held-{n}", dict(fake.application, application_id=f"APP-HELD-{n}"), f"bds-{n}")
+        store.add(f"APP-HELD-{n}", f"apr-held-{n}", dict(fake.application, application_id=f"APP-HELD-{n}"), HeldRun(f"bds-{n}"))
         fake.approval_statuses[f"apr-held-{n}"] = {"status": "pending"}
     # oldest-first listing: the five held ones come first, then the screenable one
     fake.pending_list = [{"application_id": f"APP-HELD-{n}"} for n in range(1, 6)] + [{"application_id": "APP-20260923-001"}, {"application_id": "APP-LATER"}]
@@ -262,7 +279,8 @@ def test_held_applications_are_excluded_from_the_batch(settings, fake, tmp_path)
     listing = [c for c in fake.calls if c.tool == "applications_list_pending"][0]
     assert listing.body["params"]["arguments"]["limit"] >= 50
     # no run was opened for a held application
-    assert not any(c.run_id and "APP-HELD" in c.run_id for c in fake.calls)
+    assert not any("APP-HELD" in json.dumps(c.body) for c in fake.calls if c.kind == "mcp")
+    assert len(fake.calls_of("run_open")) == 2  # the two screenings, nothing for a held one
     assert sched.status["held_applications"] == 5 and sched.status["pending_approvals"] == 5
     # the pending holds were polled but not re-raised (still pending)
     assert len(fake.calls_of("approval_poll")) == 5
@@ -317,7 +335,7 @@ def test_cli_refuses_to_rescreen_a_held_application(settings, fake, tmp_path, mo
     from screening_agent import __main__ as cli
 
     store = PendingApprovals(tmp_path)
-    store.add("APP-20260923-001", "apr-held", {"application_id": "APP-20260923-001"}, "bds-x")
+    store.add("APP-20260923-001", "apr-held", {"application_id": "APP-20260923-001"}, HeldRun("bds-x"))
     for name, value in {
         "BRUTOR_CREDENTIAL": "api_key", "BRUTOR_API_KEY": settings.api_key, "APPLICATIONS_MCP_SERVER_ID": "mcp-apps", "BUREAU_MCP_SERVER_ID": "mcp-bureau",
         "FRAUD_CARD_ID": "agentcard-fraud", "DATA_DIR": str(tmp_path), "BRUTOR_GATEWAY_URL": "http://gateway.test",

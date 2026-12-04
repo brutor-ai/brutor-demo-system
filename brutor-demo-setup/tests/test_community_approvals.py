@@ -537,7 +537,20 @@ def routes_not_served(script, paths):
     # sign-in, probed by the Enterprise variant only.
     gateway_only = {setup.PORTAL_LOGIN_PATH}
     return sorted(r for r in called_routes(script) - gateway_only
-                  if not any(p.match(r.replace("{}", "x")) for p in patterns))
+                  if not enterprise_only(r) and not any(p.match(r.replace("{}", "x")) for p in patterns))
+
+
+def enterprise_only(route):
+    """The Enterprise Control Plane's runtime hooks routes, which the scripts
+    call only after the probe found them served (setup.py step 11e, verify.py)."""
+    return route == setup.RUNTIME_HOOKS_PREFIX or route.startswith(setup.RUNTIME_HOOKS_PREFIX + "/")
+
+
+def test_the_only_enterprise_routes_are_the_runtime_hooks_ones():
+    assert setup.RUNTIME_HOOKS_PREFIX == "/v1/admin/runtime-hooks"
+    routes = called_routes("setup.py") | called_routes("verify.py") | called_routes("approve.py")
+    assert {r for r in routes if enterprise_only(r)} == {"/v1/admin/runtime-hooks"}
+    assert not enterprise_only("/v1/admin/runtime-hooksx") and enterprise_only("/v1/admin/runtime-hooks/x")
 
 
 def test_the_route_scan_sees_the_routes():

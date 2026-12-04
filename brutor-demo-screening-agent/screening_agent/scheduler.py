@@ -5,13 +5,15 @@ through, list pending applications and process up to MAX_PER_TICK
 sequentially, oldest first.
 
 The listing is the tick's own run `bds-tick-<ulid>` (step `poll_pending`):
-its listing pages, then one more read-only `applications_list_pending`
+the id names the run on its first call (the listing is no protected action:
+the tool is unscoped), and every later call echoes the run handle the gateway
+returned. Its listing pages, then one more read-only `applications_list_pending`
 (`limit` 1) that closes it `completed` with a declared outcome —
 `no_applications_available` when nothing is screenable, else
 `applications_dispatched`. Neither counts toward the operating baseline, so an
 empty poll is never read as a success of the work. The tick run is closed
 before any application is screened; each application gets a run of its own.
-MCP responses carry no derived root, so the close has to ride on a call; an
+The close rides on that call rather than on POST /v1/runs/{handle}/end; an
 unclosed tick run would be swept as `abandoned`. A listing that fails leaves
 the tick run with a failed last action: the gateway sweeps it as `errored`.
 
@@ -49,7 +51,7 @@ from .approvals import PendingApprovals, hand_off_run, resolve_pending
 from .config import Settings
 from .failures import Failure, FailureClass, classify_failure
 from .gateway import Gateway, GatewayError, new_ulid
-from .graph import build_graph, process_application
+from .graph import LetterSlot, build_graph, process_application
 from .outcomes import APPLICATIONS_DISPATCHED, HELD_FOR_UNDERWRITER, NO_APPLICATIONS_AVAILABLE
 
 log = logging.getLogger("screening_agent.scheduler")
@@ -237,7 +239,8 @@ class Scheduler:
         self.gw = gw
         self.store = store or PendingApprovals(settings.data_dir)
         self.tracker = tracker or RetryTracker(settings.data_dir, settings.max_attempts_per_application)
-        self.graph = build_graph(gw, settings, self.store)
+        self.letters = LetterSlot()
+        self.graph = build_graph(gw, settings, self.store, self.letters)
         self.stop_event = threading.Event()
         self.started_at = time.time()
         # Backoff after a system-class failure: `streak` consecutive failed
@@ -272,7 +275,7 @@ class Scheduler:
     def list_pending(self, limit: int, after: str | None = None, *, outcome_id: str | None = None) -> list[dict[str, Any]]:
         """applications_list_pending inside the open tick run (step poll_pending).
 
-        Never outside a run: a proxied call without run headers makes the
+        Never outside a run: a proxied call without run context makes the
         gateway mint a root that the idle sweeper later closes as `abandoned`,
         which would skew the completion and abandoned rates the envelope
         grades. `outcome_id` closes the tick run on this call:
@@ -295,7 +298,7 @@ class Scheduler:
         )
         log.info(
             "run=%s tick_poll=1%s%s",
-            ctx.run_id,
+            ctx.label(),
             f" after={after}" if after else "",
             f" state=completed outcome={outcome_id}" if outcome_id else "",
         )
@@ -448,7 +451,8 @@ class Scheduler:
 
     # -- one application --------------------------------------------------------
     def process_one(self, application_id: str):
-        result = process_application(self.gw, self.settings, self.store, application_id, graph=self.graph)
+        result = process_application(self.gw, self.settings, self.store, application_id, graph=self.graph,
+                                    letters=self.letters)
         self.status["applications_processed"] += 1
         if result.state == "completed":
             self.tracker.clear(application_id)
@@ -538,6 +542,7 @@ class Scheduler:
                     {
                         "application_id": app_id,
                         "run_id": result.run_id,
+                        "root": result.root,
                         "state": result.state,
                         "outcome": result.outcome,
                         "failure": result.failure.label() if result.failure else None,

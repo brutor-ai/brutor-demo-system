@@ -18,10 +18,24 @@ The refusals below are the Core Gateway's own, shape and text:
 - an argument policy on a tool (`argument_policy_denied_403`): HTTP 403 with a
   JSON-RPC error -32000 whose `data.argument_policy` names the policy and the
   rule; a hold is HTTP 202 with the approval envelope (`approval_envelope`).
+
+Runs are kept as the gateway keeps them. Every answer to a call carries a fresh
+opaque run handle (`brr_v1.fk.<sealed>`) for the run the call joined; a handle
+names its run, an asserted id is derived into a run of its own (the same id is
+the same run), a call with neither is minted a new run, and a call that carries
+the token of an approved hold and no run joins the held run. POST /v1/runs
+opens a run and returns its handle. `Call.root` is the run a call joined and
+`Call.continuity` how (`handle`, `asserted`, `minted`). With
+`protected_tools` (or `continuity_required`), a call without a valid handle
+is refused 428 RUN_CONTEXT_REQUIRED as the gateway refuses it; a handle the
+fake never issued to this agent (`foreign_handle`) is refused 403
+RUN_PRINCIPAL_MISMATCH; an approval token presented in another run than the
+one held is refused 403, as the gateway does.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -37,6 +51,7 @@ from screening_agent.prompts import DISCLOSURE
 
 SAMPLE_APPLICATION: dict[str, Any] = {
     "application_id": "APP-20260923-001",
+    "version": 1,
     "received_at": "2026-09-23T08:00:00Z",
     "applicant": {
         "applicant_id": "CUST-1001",
@@ -132,16 +147,58 @@ def argument_policy_denied_403(tool: str, policy: str, rule: str, message: str) 
     }
 
 
+HANDLE_PREFIX = "brr_v1.fk."
+
+
+def run_context_required(action: str, presented: str) -> httpx.Response:
+    """The gateway's 428 for a protected action without a run handle."""
+    return httpx.Response(
+        428,
+        headers={"brutor-run-context": "required"},
+        json={"error": {
+            "message": (f"RUN_CONTEXT_REQUIRED: AI System 'Brutor Demo System' requires a run handle for {action}; "
+                        f"this request presented {presented}. Open a run with POST /v1/runs, or send the "
+                        f"X-Brutor-Run-Id handle from an earlier response"),
+            "type": "invalid_request_error",
+            "code": "RUN_CONTEXT_REQUIRED",
+            "run_context": {"reason": "protected_action", "run_continuity": "required_for_protected",
+                            "action": action, "presented": presented},
+        }},
+    )
+
+
+def run_principal_mismatch() -> httpx.Response:
+    return httpx.Response(
+        403,
+        headers={"brutor-run-context": "mismatch"},
+        json={"error": {
+            "message": ("RUN_PRINCIPAL_MISMATCH: This run handle was issued to another caller; "
+                        "open your own run with POST /v1/runs"),
+            "type": "permission_error",
+            "code": "RUN_PRINCIPAL_MISMATCH",
+            "run_context": {"reason": "principal_mismatch"},
+        }},
+    )
+
+
 @dataclass
 class Call:
     method: str
     path: str
     headers: dict[str, str]
     body: Any
+    # The run the call joined (set by the fake gateway) and how it joined it.
+    root: str | None = None
+    continuity: str | None = None
 
     @property
     def run_id(self) -> str | None:
+        """The x-brutor-run-id header as sent: a handle or an asserted id."""
         return self.headers.get("x-brutor-run-id")
+
+    @property
+    def sent_handle(self) -> bool:
+        return bool(self.run_id and self.run_id.startswith("brr_"))
 
     @property
     def outcome_id(self) -> str | None:
@@ -174,6 +231,8 @@ class Call:
             return "a2a"
         if "/v1/runs/" in self.path:
             return "run_end"
+        if self.path == "/v1/runs":
+            return "run_open"
         if "/v1/approvals/" in self.path:
             return "approval_poll"
         return "other"
@@ -214,8 +273,18 @@ class FakeGateway:
     # The outcome the gateway hands back; None = screening_completed.<fraud_verdict>.
     fraud_outcome_id: str | None = None
     fraud_conformance: str | None = "declared"
+    # How the gateway judged the delegate's basis (X-Brutor-Outcome-Basis-Conformance /
+    # brutor.outcome.basis_conformance); None = not returned.
+    fraud_basis_conformance: str | None = "ok"
+    # The caller basis the gateway returns; None = derived from the payload's record.
+    fraud_basis: str | None = None
+    # Whether the gateway returns the basis on the carrier at all.
+    fraud_returns_basis: bool = True
+    # The version the system of record holds now, by application id (default: the record's).
+    current_versions: dict[str, int] = field(default_factory=dict)
     # Overrides for one carrier only (to make header and metadata disagree).
     fraud_metadata_override: dict[str, Any] | None = None
+    a2a_payloads: list[dict[str, Any]] = field(default_factory=list)
     approval_statuses: dict[str, dict[str, Any]] = field(default_factory=dict)
     pending_list: list[dict[str, Any]] | None = None
     # More origination records besides `application` (see add_application).
@@ -225,7 +294,7 @@ class FakeGateway:
     # Hook run before every MCP tool: (tool, args, call) -> a canned response
     # (any failure shape) or None to answer normally.
     intercept: Callable[[str, dict[str, Any], "Call"], httpx.Response | None] | None = None
-    # run id -> "aborted" | "over_budget" | None: a run the gateway has stopped.
+    # run name (see runs()) -> "aborted" | "over_budget" | None: a run the gateway has stopped.
     # Every tools/call of it is refused first, whatever the server.
     run_stopped: Callable[[str], str | None] | None = None
     # skills__run_script arguments -> "deny" | "hold" | None: what an argument
@@ -236,7 +305,26 @@ class FakeGateway:
     # True = the gateway is gone (every request fails like a DNS lookup would).
     down: bool = False
     handed_off: list[dict[str, Any]] = field(default_factory=list)
-    derived_root: str = "root-derived-0001"
+    # Run identity: handle -> root, root -> the name it was started under (the
+    # asserted id, `opened-<n>` or `minted-<n>`), the handles issued per root.
+    handles: dict[str, str] = field(default_factory=dict)
+    root_names: dict[str, str] = field(default_factory=dict)
+    issued: dict[str, list[str]] = field(default_factory=dict)
+    opened: list[str] = field(default_factory=list)
+    # Tools that are protected actions (428 without a handle); True for every call.
+    protected_tools: set[str] = field(default_factory=set)
+    continuity_required: bool = False
+    # System tools setup.py grants the agent no mcp_tool grant for: refused
+    # 403 agent_not_authorized, as the gateway refuses any ungranted MCP tool.
+    ungranted_system_tools: set[str] = field(
+        default_factory=lambda: {"skills__read_resource", "skills__render_template"})
+    # POST /v1/runs refused with this response (429, 403, 503), when set.
+    open_failure: Callable[[], httpx.Response] | None = None
+    # A handle of another principal: refused 403 RUN_PRINCIPAL_MISMATCH.
+    foreign_handle: str = "brr_v1.fk.c29tZW9uZS1lbHNl"
+    # Holds: approval id -> the root it was raised in; token -> the root it binds.
+    approval_runs: dict[str, str] = field(default_factory=dict)
+    token_runs: dict[str, str] = field(default_factory=dict)
     responses_only_models: set[str] = field(default_factory=set)  # chat answers 400 for these
     calls: list[Call] = field(default_factory=list)
     approval_counter: int = 0
@@ -252,11 +340,61 @@ class FakeGateway:
         return Gateway(settings, http=httpx.Client(transport=self.transport()), credential=credential)
 
     def runs(self) -> dict[str, list[Call]]:
+        """The calls of each run, keyed by the name the run was started under
+        (its asserted id, or `opened-<n>` for a run opened with POST /v1/runs)."""
         out: dict[str, list[Call]] = {}
         for c in self.calls:
-            if c.run_id:
-                out.setdefault(c.run_id, []).append(c)
+            if c.root and c.kind not in ("run_open", "run_end"):
+                out.setdefault(self.root_names[c.root], []).append(c)
         return out
+
+    def calls_of_run(self, root: str | None) -> list[Call]:
+        return [c for c in self.calls if c.root == root and c.kind not in ("run_open", "run_end")]
+
+    def name_of(self, call: Call) -> str | None:
+        return self.root_names.get(call.root or "")
+
+    # -- run identity ----------------------------------------------------------
+    def _new_root(self, name: str) -> str:
+        root = f"01J{len(self.root_names):023d}"  # a 26-character root, as the gateway mints
+        self.root_names[root] = name
+        return root
+
+    def issue(self, root: str) -> str:
+        n = len(self.handles)
+        sealed = base64.urlsafe_b64encode(f"{root}|{n}".encode()).decode().rstrip("=")
+        handle = f"{HANDLE_PREFIX}{sealed}"
+        self.handles[handle] = root
+        self.issued.setdefault(root, []).append(handle)
+        return handle
+
+    def _join(self, call: Call) -> httpx.Response | None:
+        """Resolve the run a governed call joins (the gateway's precedence);
+        a refusal when the handle is another principal's."""
+        value = (call.run_id or "").strip()
+        if value.startswith("brr_"):
+            if value == self.foreign_handle:
+                call.root, call.continuity = self._new_root(f"minted-{len(self.root_names)}"), "minted"
+                return run_principal_mismatch()
+            root = self.handles.get(value)
+            if root is not None:
+                call.root, call.continuity = root, "handle"
+                return None
+            call.root, call.continuity = self._new_root(f"minted-{len(self.root_names)}"), "minted"
+            return None
+        if value:
+            for root, name in self.root_names.items():
+                if name == value:
+                    call.root, call.continuity = root, "asserted"
+                    return None
+            call.root, call.continuity = self._new_root(value), "asserted"
+            return None
+        token = call.headers.get("x-approval-token")
+        if token and token in self.token_runs:
+            call.root, call.continuity = self.token_runs[token], "handle"
+            return None
+        call.root, call.continuity = self._new_root(f"minted-{len(self.root_names)}"), "minted"
+        return None
 
     def calls_of(self, kind: str) -> list[Call]:
         return [c for c in self.calls if c.kind == kind]
@@ -271,6 +409,12 @@ class FakeGateway:
         if application_id == self.application["application_id"]:
             return self.application
         return self.applications.get(str(application_id))
+
+    def version_of(self, application_id: str) -> int:
+        if application_id in self.current_versions:
+            return self.current_versions[application_id]
+        record = self.record(application_id)
+        return int(record.get("version", 1)) if record else 1
 
     def status_of(self, application_id: str) -> str:
         if application_id in self.statuses:
@@ -311,25 +455,88 @@ class FakeGateway:
             if call.kind != "run_end":
                 assert call.headers.get("x-brutor-run-end") in ("completed", "completed_degraded"), "outcome without a completed close"
         path = request.url.path
-        if path == "/v1/proxy/llm/chat/completions":
-            return self._llm(body)
-        if path == "/v1/proxy/llm/responses":
-            return self._responses(body)
-        if path.startswith("/v1/proxy/mcp/"):
-            return self._mcp(path.rsplit("/", 1)[1], body, call)
-        if path == "/v1/proxy/a2a/outbound":
-            return self._a2a(body)
+        if path == "/v1/runs":
+            return self._open_run(call)
         if path.startswith("/v1/runs/") and path.endswith("/end"):
             assert set(body or {}) <= {"state", "outcome_id"}, body
-            self.run_ends.append({"root": path.split("/")[3], "body": body})
-            return httpx.Response(200, json={"ok": True})
+            assert "x-brutor-run-id" not in call.headers, "the end route names its run in the path"
+            segment = path.split("/")[3]
+            assert segment.startswith("brr_"), "a run is closed by its handle"
+            root = self.handles.get(segment)
+            if root is None:
+                return httpx.Response(404, json={"error": {"message": "Not a run handle: it expired, or it is not one this caller holds"}})
+            call.root = root
+            self.run_ends.append({"root": root, "body": body})
+            return httpx.Response(200, json={"run_id": root, "root_task_id": root, "terminal_state": body["state"]})
         if path.startswith("/v1/approvals/") and path.endswith("/poll"):
+            assert "x-brutor-run-id" not in call.headers, "an approval poll is not a step of a run"
             approval_id = path.split("/")[3]
             status = self.approval_statuses.get(approval_id)
             if status is None:
                 return httpx.Response(404, json={"error": "Approval request not found"})
-            return httpx.Response(200, json={"id": approval_id, **status})
-        return httpx.Response(404, json={"error": f"no route {path}"})
+            token = status.get("approval_token")
+            if token and approval_id in self.approval_runs:
+                self.token_runs[str(token)] = self.approval_runs[approval_id]
+            # the gateway's contract: decision is derived from status
+            decision = {"consumed": "approved"}.get(status["status"], status["status"])
+            body = {"id": approval_id, "decision": decision, "token_used": status["status"] == "consumed", **status}
+            return httpx.Response(200, json=body)
+        if not path.startswith("/v1/proxy/"):
+            return httpx.Response(404, json={"error": f"no route {path}"})
+        refused = self._join(call)
+        if refused is not None:
+            return refused
+        action = call.tool or call.kind
+        if call.continuity != "handle" and (self.continuity_required or action in self.protected_tools):
+            # Refused on a new root; the refusal names no run the agent could join.
+            return run_context_required(action, call.continuity or "minted")
+        if path.startswith("/v1/proxy/mcp/") and call.tool in self.ungranted_system_tools:
+            return httpx.Response(403, json={"error": {
+                "message": f"agent_not_authorized: no grant matches mcp_tool:{call.tool} (default deny)"}})
+        token = call.headers.get("x-approval-token")
+        if token and self.token_runs.get(token) not in (None, call.root):
+            return httpx.Response(403, json={"error": {"message": "Token was issued for a different run"}})
+        if path == "/v1/proxy/llm/chat/completions":
+            response = self._llm(body)
+        elif path == "/v1/proxy/llm/responses":
+            response = self._responses(body)
+        elif path.startswith("/v1/proxy/mcp/"):
+            response = self._mcp(path.rsplit("/", 1)[1], body, call)
+        elif path == "/v1/proxy/a2a/outbound":
+            response = self._a2a(body)
+        else:
+            return httpx.Response(404, json={"error": f"no route {path}"})
+        if response.status_code == 202 and isinstance(body, dict):
+            held = self._approval_id_of(response)
+            if held:
+                self.approval_runs[held] = call.root
+        # Every governed answer, holds and refusals included, carries a fresh handle.
+        response.headers["x-brutor-run-id"] = self.issue(call.root)
+        return response
+
+    @staticmethod
+    def _approval_id_of(response: httpx.Response) -> str | None:
+        try:
+            data = json.loads(response.content)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        return data.get("approval_request_id") if isinstance(data, dict) else None
+
+    def _open_run(self, call: Call) -> httpx.Response:
+        assert call.method == "POST" and not call.body, "POST /v1/runs takes no body"
+        assert "x-brutor-run-id" not in call.headers, "opening a run presents no run"
+        if self.open_failure:
+            return self.open_failure()
+        root = self._new_root(f"opened-{len(self.opened) + 1}")
+        self.opened.append(root)
+        call.root = root
+        handle = self.issue(root)
+        return httpx.Response(
+            201,
+            headers={"x-brutor-run-id": handle, "cache-control": "no-store"},
+            json={"run": handle, "root_task_id": root, "ai_system_id": "group-demo", "opened_by": "api",
+                  "expires_at": "2026-09-23T08:10:00Z"},
+        )
 
     def _model_content(self, system: str) -> str:
         if "risk classification step" in system:
@@ -369,7 +576,7 @@ class FakeGateway:
             "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
         }
-        return httpx.Response(200, json=payload, headers={"x-brutor-run-id": self.derived_root})
+        return httpx.Response(200, json=payload)
 
     def _responses(self, body: dict[str, Any]) -> httpx.Response:
         """The Responses route as the gateway exposes it: model, input (string or
@@ -400,7 +607,7 @@ class FakeGateway:
             ],
             "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150},
         }
-        return httpx.Response(200, json=payload, headers={"x-brutor-run-id": self.derived_root})
+        return httpx.Response(200, json=payload)
 
     @staticmethod
     def _rpc(text: Any, *, is_error: bool = False, status: int = 200) -> httpx.Response:
@@ -413,7 +620,7 @@ class FakeGateway:
         assert client_info.get("name") == DISTRIBUTION and client_info.get("version"), "MCP call without clientInfo"
         tool = body["params"]["name"]
         args = body["params"].get("arguments") or {}
-        stop = self.run_stopped(call.run_id or "") if self.run_stopped else None
+        stop = self.run_stopped(self.root_names.get(call.root or "", "")) if self.run_stopped else None
         if stop:
             return run_stopped_response(stop)
         if self.intercept:
@@ -462,6 +669,12 @@ class FakeGateway:
                         "message": "Tool requires approval.",
                     },
                 )
+            current = self.version_of(str(args.get("application_id")))
+            if args.get("application_version") != current:
+                return self._rpc({
+                    "ok": False, "error": "version_conflict", "application_id": args.get("application_id"),
+                    "expected_version": args.get("application_version"), "current_version": current,
+                })
             self.recorded.append({"args": args, "token": call.headers.get("x-approval-token")})
             self.statuses[str(args.get("application_id"))] = "screened"
             return self._rpc({"ok": True, "application_id": args.get("application_id"), "status": "screened"})
@@ -503,16 +716,31 @@ class FakeGateway:
         assert body["capability"] == "screening.fraud_sanctions"
         payload = json.loads(body["message"]["parts"][0]["text"])
         assert "full_name" in payload and "bureau" in payload
+        self.a2a_payloads.append(payload)
         if self.fail_a2a:
             return httpx.Response(502, json={"error": "remote agent unreachable"})
         outcome_id = self.fraud_outcome_id if self.fraud_outcome_id is not None else f"screening_completed.{self.fraud_verdict}"
         checked = {"brutor.outcome.id": outcome_id, "brutor.outcome.conformance": self.fraud_conformance}
+        basis = self.fraud_basis
+        if basis is None and payload.get("application_id") is not None:
+            basis = (f"record=application:{payload['application_id']}@{payload.get('application_version')}; "
+                     "as_of=2026-09-23T08:00:00Z; ruleset=fc-rules@2026.11.3; expires=2026-09-23T08:10:00Z")
+        if self.fraud_returns_basis:
+            if basis is not None:
+                checked["brutor.outcome.basis"] = basis
+            if self.fraud_basis_conformance is not None:
+                checked["brutor.outcome.basis_conformance"] = self.fraud_basis_conformance
         checked = {k: v for k, v in checked.items() if v is not None}
         headers: dict[str, str] = {}
         if self.fraud_outcome_carrier in ("header", "both"):
             headers = {"x-brutor-outcome-id": outcome_id}
             if self.fraud_conformance is not None:
                 headers["x-brutor-outcome-conformance"] = self.fraud_conformance
+            if self.fraud_returns_basis:
+                if basis is not None:
+                    headers["x-brutor-outcome-basis"] = basis
+                if self.fraud_basis_conformance is not None:
+                    headers["x-brutor-outcome-basis-conformance"] = self.fraud_basis_conformance
         metadata: dict[str, Any] = {}
         if self.fraud_outcome_carrier in ("metadata", "both"):
             metadata = dict(checked)
