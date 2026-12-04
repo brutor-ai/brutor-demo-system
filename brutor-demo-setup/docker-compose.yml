@@ -10,23 +10,61 @@
 # `agent` profile so `demo.sh up` can start the MCP servers and the fraud agent
 # first, provision, and only then start it.
 #
-# Workload identity: SPIRE (server, agent, OIDC Discovery Provider) issues each
-# agent a JWT-SVID with audience `brutor`; the agents present it to the gateway
-# as their Bearer credential. Configuration and the join-token fallback are in
+# Workload identity: the demo's SPIRE (server, agent, OIDC Discovery Provider)
+# is the trust domain borealis.example. It issues each agent a JWT-SVID and an
+# X.509-SVID; the agents prove possession of their keys on every call:
+#
+#   screening agent  its JWT-SVID exchanged at the gateway for a DPoP-bound
+#                    token, a proof per request (http://core:8100)
+#   fraud screener   its X.509-SVID over mutual TLS to the gateway's mTLS
+#                    listener (https://core:8443), no token at all
+#
+# The gateway verifies both against the trust bundle the demo's SPIRE Server
+# publishes at its bundle endpoint (https://brutor-demo-spire-server:8444,
+# https_web), whose certificate Brutor Agent Control's own installation CA
+# signs (brutor-demo-spire-certs below), so the gateway already trusts it. The
+# demo's SPIRE federates with the gateway's trust domain brutor.local through
+# that package's bundle endpoint (https://spire-server:8444), so the fraud
+# screener verifies the gateway's certificate against the Workload API's
+# bundles. Brutor Agent Control must run with `./docker-start.sh --with-spire
+# --with-mtls` (demo.sh checks). Every SPIRE service is named
+# brutor-demo-spire-*: on the shared network a plain `spire-server` is the
+# package's. Configuration and the join-token fallback are in
 # spire/README.md. Images are pinned by version and digest.
 
 name: brutor-demo-system
 
 services:
-  spire-server:
+  # The trust domain borealis.example: registration entries, signing keys,
+  # and two HTTPS endpoints. Its bundle endpoint (8444, profile https_web)
+  # serves the trust domain's bundle (X.509 and JWT authorities) with the
+  # certificate brutor-demo-spire-certs signs, for the gateway's trust bundle
+  # source; it is reached on the docker network only. And it fetches the
+  # bundle of brutor.local from the package's bundle endpoint: SPIRE's
+  # federation client verifies that endpoint under Web PKI with Go's system
+  # roots, which SSL_CERT_FILE names: the package's installation CA, mounted
+  # read-only (BRUTOR_PACKAGE_CA_FILE; demo.sh writes it from the
+  # installation's CA volume and restarts this server when the CA changes,
+  # Go reading its roots once per process).
+  brutor-demo-spire-server:
     image: ghcr.io/spiffe/spire-server:1.15.5@sha256:584a9c5cc95b9457f5033e7e4488d603fffe5ec48a80c4dba14b05c5e1c2c384
     container_name: brutor-demo-spire-server
     restart: unless-stopped
     command: ["-config", "/opt/spire/conf/server/server.conf"]
+    environment:
+      SSL_CERT_FILE: /run/spire-server/package-ca/ca.crt
     volumes:
       - ./spire/server.conf:/opt/spire/conf/server/server.conf:ro
       - brutor-demo-spire-server-data:/run/spire/server
       - brutor-demo-spire-server-socket:/tmp/spire-server/private
+      - brutor-demo-spire-server-tls:/run/spire-server/tls:ro
+      # Never created as an empty directory when missing: demo.sh writes it first.
+      - type: bind
+        source: ${BRUTOR_PACKAGE_CA_FILE:-./spire/runtime/install-ca/ca.crt}
+        target: /run/spire-server/package-ca/ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "/opt/spire/bin/spire-server", "healthcheck"]
       interval: 5s
@@ -35,20 +73,67 @@ services:
     networks:
       - brutor-network
 
-  # Publishes the server's JWT signing keys; the gateway reads them at
-  # http://brutor-demo-spire-oidc:8008/keys (the IdP's jwks_uri).
-  spire-oidc:
+  # The certificates of the demo's two HTTPS endpoints (the OIDC Discovery
+  # Provider, the SPIRE Server's bundle endpoint), signed by the installation
+  # CA of the running Brutor Agent Control: its own install-ca module, run
+  # from its own Control Plane image with --existing-ca (it signs, and never
+  # makes a CA), against its own CA volume. The CA's key stays on that volume;
+  # the demo gets each endpoint's certificate and key alone, and the CA
+  # certificate (spire/runtime/install-ca/ca.crt: for curl on this host, and
+  # the SPIRE Server's trust in the package's bundle endpoint). demo.sh finds
+  # the image and the volume from the running Control Plane
+  # (BRUTOR_INSTALL_CA_IMAGE, BRUTOR_INSTALL_CA_VOLUME) and runs this job
+  # before each start of SPIRE: a certificate due within 30 days, or signed
+  # by a CA that has since been replaced, is made again. No network, a
+  # read-only root, no capability but the one that hands each key to its
+  # server's user (uid 1000, the user both images run as).
+  brutor-demo-spire-certs:
+    image: ${BRUTOR_INSTALL_CA_IMAGE:-}
+    profiles:
+      - certificate
+    restart: "no"
+    user: "0"
+    entrypoint:
+      - python
+      - -m
+      - app.services.install_ca
+      - /tls
+      - --existing-ca
+      - --server
+      - brutor-demo-spire-oidc:1000=brutor-demo-spire-oidc,localhost,127.0.0.1
+      - --server
+      - brutor-demo-spire-server:1000=brutor-demo-spire-server
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - brutor-install-ca:/tls/ca
+      - brutor-demo-spire-oidc-tls:/tls/servers/brutor-demo-spire-oidc
+      - brutor-demo-spire-server-tls:/tls/servers/brutor-demo-spire-server
+      - ./spire/runtime/install-ca:/tls/trust
+
+  # Publishes the server's JWT signing keys over https only, at
+  # https://brutor-demo-spire-oidc:8443/keys (the issuer of the JWT-SVIDs).
+  # The gateway takes the same keys from the trust bundle; the provider stays
+  # for other relying parties and for curl on this host.
+  brutor-demo-spire-oidc:
     image: ghcr.io/spiffe/oidc-discovery-provider:1.15.5@sha256:8889641f0eaec84bb42ea1445dff71c0a6a2cfd2a3cfbbee63d17578aaaec7fc
     container_name: brutor-demo-spire-oidc
     restart: unless-stopped
     command: ["-config", "/opt/spire/conf/oidc-discovery-provider.conf"]
     ports:
-      - "127.0.0.1:${SPIRE_OIDC_HOST_PORT:-9208}:8008"
+      - "127.0.0.1:${SPIRE_OIDC_HOST_PORT:-9208}:8443"
     volumes:
       - ./spire/oidc-discovery-provider.conf:/opt/spire/conf/oidc-discovery-provider.conf:ro
       - brutor-demo-spire-server-socket:/tmp/spire-server/private
+      - brutor-demo-spire-oidc-tls:/run/spire-oidc/tls:ro
     depends_on:
-      spire-server:
+      brutor-demo-spire-server:
         condition: service_healthy
     networks:
       - brutor-network
@@ -57,7 +142,7 @@ services:
   # process's container through the Docker socket (read-only), and needs the
   # host's process table to map the caller to its container. Without the
   # socket, see the join-token and unix-attestor fallback in spire/README.md.
-  spire-agent:
+  brutor-demo-spire-agent:
     image: ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481
     container_name: brutor-demo-spire-agent
     restart: unless-stopped
@@ -73,7 +158,7 @@ services:
       - brutor-demo-spire-agent-socket:/tmp/spire-agent/public
       - /var/run/docker.sock:/var/run/docker.sock:ro
     depends_on:
-      spire-server:
+      brutor-demo-spire-server:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "/opt/spire/bin/spire-agent", "healthcheck"]
@@ -118,9 +203,30 @@ services:
     networks:
       - brutor-network
 
+  # Enterprise Edition scene: stands where the customer's ACS manifest says its classifier is
+  # (`classifier.lending.example`) and counts what connects. Brutor serves the annotator from
+  # its guardrails and never calls the endpoint, so `verify.py --acs` requires the count 0.
+  classifier-standin:
+    image: python:3.12-slim
+    container_name: brutor-demo-classifier-standin
+    restart: unless-stopped
+    command: ["python", "/app/classifier_standin.py"]
+    volumes:
+      - ./classifier_standin.py:/app/classifier_standin.py:ro
+    ports:
+      - "127.0.0.1:${CLASSIFIER_HOST_PORT:-3016}:8080"
+    networks:
+      brutor-network:
+        aliases:
+          - classifier.lending.example
+
   fraud-screener-agent:
     build:
       context: ../brutor-demo-fraud-screener-agent
+      # brutor-agent-auth wheels of your own, looked in before PyPI
+      # (sdk-wheels/README.md); empty: from the package index.
+      additional_contexts:
+        brutor-agent-auth-wheels: ${BRUTOR_AGENT_AUTH_WHEELS:-./sdk-wheels}
       args:
         # The release's build id (e.g. the git SHA), baked into the image and
         # sent as X-Brutor-Agent-Build. Empty = no build header.
@@ -139,14 +245,36 @@ services:
     environment:
       A2A_PORT: "9200"
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"
-      # The credential is a JWT-SVID from the SPIRE Agent's Workload API.
-      # BRUTOR_CREDENTIAL=api_key (in .demo.env, development stage only)
-      # switches to the key in FRAUD_BRUTOR_API_KEY instead.
+      # The credential is the X.509-SVID from the SPIRE Agent's Workload API,
+      # presented in the TLS handshake with the gateway's mTLS listener; the
+      # model call carries no Authorization header. The gateway's certificate
+      # is verified against the Workload API's bundles (brutor.local is
+      # federated) and must carry the gateway's SPIFFE ID. setup.py writes
+      # FRAUD_BRUTOR_CREDENTIAL to .demo.env (api_key in the development-stage
+      # walkthrough: the key in FRAUD_BRUTOR_API_KEY). Nothing is published on
+      # the host for it.
+      BRUTOR_CREDENTIAL: "${FRAUD_BRUTOR_CREDENTIAL:-mtls}"
       SPIFFE_ENDPOINT_SOCKET: unix:///run/spire/sockets/api.sock
       BRUTOR_GATEWAY_URL: http://core:8100
+      BRUTOR_GATEWAY_MTLS_URL: https://core:8443
+      BRUTOR_GATEWAY_SPIFFE_ID: spiffe://brutor.local/brutor-core
       BRUTOR_TENANT_ID: "${BRUTOR_TENANT_ID:-default}"
       A2A_PUBLIC_URL: http://brutor-demo-fraud-screener-agent:9200
       CLASSIFIER_MODEL: "${CLASSIFIER_MODEL:-gpt-5.2}"
+      # How long a screening verdict stays good (seconds). The stale-verdict
+      # scene of `verify.py --consumption` needs 5: ./demo.sh start with
+      # FRAUD_VERDICT_TTL_SECONDS=5 in .env, then back to 600.
+      FRAUD_VERDICT_TTL_SECONDS: "${FRAUD_VERDICT_TTL_SECONDS:-600}"
+      # Enterprise Edition variant: the screener joins its caller's run through runtime
+      # hooks (needs the image built with the runtime hooks wheel). FRAUD_RUNTIME_HOOKS
+      # follows BRUTOR_DEMO_RUNTIME_HOOKS unless set: 0 is the screener without hooks,
+      # which an AI System in mode `required` refuses (DELEGATE_NOT_HOOKED).
+      BRUTOR_DEMO_RUNTIME_HOOKS: "${FRAUD_RUNTIME_HOOKS:-${BRUTOR_DEMO_RUNTIME_HOOKS:-0}}"
+      # The SDK writes the SVID and its (encrypted) key for Python's ssl to a
+      # private directory: in memory, never on the image's disk.
+      TMPDIR: /run/fraud-screener
+    tmpfs:
+      - /run/fraud-screener:size=4m,mode=0700,uid=10102,gid=10102
     volumes:
       - brutor-demo-spire-agent-socket:/run/spire/sockets:ro
     networks:
@@ -155,6 +283,8 @@ services:
   screening-agent:
     build:
       context: ../brutor-demo-screening-agent
+      additional_contexts:
+        brutor-agent-auth-wheels: ${BRUTOR_AGENT_AUTH_WHEELS:-./sdk-wheels}
       args:
         # The release's build id (e.g. the git SHA), baked into the image and
         # sent as X-Brutor-Agent-Build. Empty = no build header.
@@ -173,6 +303,10 @@ services:
     env_file:
       - path: .demo.env
         required: false
+    # The credential (BRUTOR_CREDENTIAL=dpop in .demo.env): the JWT-SVID
+    # exchanged for a DPoP-bound token, a proof on every request, each naming
+    # the gateway's public URL (BRUTOR_GATEWAY_PUBLIC_URL, which setup.py reads
+    # from the running gateway and writes to .demo.env).
     environment:
       SPIFFE_ENDPOINT_SOCKET: unix:///run/spire/sockets/api.sock
       BRUTOR_GATEWAY_URL: http://core:8100
@@ -186,6 +320,14 @@ services:
       CLASSIFIER_API: "${CLASSIFIER_API:-chat}"
       DRAFTER_API: "${DRAFTER_API:-responses}"
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      # Enterprise Edition variant: the decision letter is written through the
+      # gateway's runtime hooks (needs the image built with the runtime hooks
+      # wheel, BRUTOR_RUNTIME_HOOKS_WHEEL). 0 = the Community demo.
+      BRUTOR_DEMO_RUNTIME_HOOKS: "${BRUTOR_DEMO_RUNTIME_HOOKS:-0}"
+      RUNTIME_HOOKS_APPROVAL_WAIT_SECONDS: "${RUNTIME_HOOKS_APPROVAL_WAIT_SECONDS:-300}"
+      # 1 after `setup.py --require-hooks`: the AI System requires runtime hooks, so every
+      # gateway call of a run carries the hooked session's run handle.
+      RUNTIME_HOOKS_REQUIRED: "${RUNTIME_HOOKS_REQUIRED:-0}"
     volumes:
       - brutor-demo-agent-data:/data
       - brutor-demo-spire-agent-socket:/run/spire/sockets:ro
@@ -196,6 +338,27 @@ services:
     networks:
       - brutor-network
 
+  # Enterprise Edition scene: the loan letters written from .NET through runtime hooks, with
+  # a workload identity of its own (SPIRE entry `dotnet-letters`, registered by `demo.sh up`).
+  # Not started with the others: `./demo.sh acs-dotnet-scene` runs it once.
+  dotnet-letters:
+    build:
+      context: ../brutor-demo-dotnet-letters
+    image: brutor-demo-dotnet-letters:local
+    container_name: brutor-demo-dotnet-letters
+    profiles:
+      - dotnet
+    labels:
+      io.brutor.demo.workload: dotnet-letters
+    environment:
+      SPIFFE_ENDPOINT_SOCKET: unix:///run/spire/sockets/api.sock
+      BRUTOR_GATEWAY_URL: http://core:8100
+      BRUTOR_TENANT_ID: "${BRUTOR_TENANT_ID:-default}"
+    volumes:
+      - brutor-demo-spire-agent-socket:/run/spire/sockets:ro
+    networks:
+      - brutor-network
+
 volumes:
   brutor-demo-applications-data:
   brutor-demo-agent-data:
@@ -203,6 +366,13 @@ volumes:
   brutor-demo-spire-server-socket:
   brutor-demo-spire-agent-data:
   brutor-demo-spire-agent-socket:
+  brutor-demo-spire-oidc-tls:
+  brutor-demo-spire-server-tls:
+  # Brutor Agent Control's installation CA (its install-ca job's volume),
+  # found by demo.sh. Only brutor-demo-spire-certs mounts it.
+  brutor-install-ca:
+    external: true
+    name: ${BRUTOR_INSTALL_CA_VOLUME:-brutor-agent-control_install_ca}
 
 networks:
   brutor-network:

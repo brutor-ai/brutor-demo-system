@@ -26,6 +26,7 @@ from starlette.responses import JSONResponse
 
 from applications_mcp.generator import Generator, generator_enabled, purpose_short
 from applications_mcp.store import Store, resolve_data_dir
+from applications_mcp.update import CHANGEABLE, UpdateRefused, update as apply_update
 
 SERVICE_NAME = "brutor-demo-applications-mcp"
 HOST = os.environ.get("MCP_HOST", "0.0.0.0")
@@ -114,6 +115,7 @@ def list_pending(limit: int = 10, after: str | None = None) -> list[dict[str, An
             "application_id": a["application_id"],
             "received_at": a["received_at"],
             "amount_eur": a["requested_amount_eur"],
+            "version": a["version"],
             "purpose_short": purpose_short(a["purpose"]),
         }
         for a in pending[:limit]
@@ -124,7 +126,7 @@ def list_pending(limit: int = 10, after: str | None = None) -> list[dict[str, An
 def applications_list_pending(limit: int = 10, after: str | None = None) -> str:
     """List applications that have not been screened yet (status `received`), oldest first.
 
-    Returns a JSON array `[{application_id, received_at, amount_eur, purpose_short}]` as
+    Returns a JSON array `[{application_id, received_at, amount_eur, version, purpose_short}]` as
     one text item. (It is returned as a string on purpose: FastMCP would otherwise split
     a Python list into one content item per element, and an empty list into no content
     at all, while the gateway contract is "the JSON is in result.content[0].text".)
@@ -160,8 +162,11 @@ def applications_set_recommendation(
     affordability_class: str,
     fraud_verdict: str,
     customer_letter: str,
+    application_version: int,
 ) -> dict[str, Any]:
     """Record the screening recommendation and mark the application as screened.
+
+    Fails with `version_conflict` if the application changed since `application_version`.
 
     Fails with `already_screened` if a recommendation was recorded before, with
     `in_manual_review` once the application was handed off to manual review, and with
@@ -179,6 +184,8 @@ def applications_set_recommendation(
         affordability_class: comfortable, tight or unaffordable from the skill.
         fraud_verdict: clear, review or hit from the fraud screener.
         customer_letter: the letter drafted for the applicant, with the AI disclosure.
+        application_version: the record version the recommendation was decided against;
+            the call fails with `version_conflict` if the application changed since.
     """
     recommendation = str(recommendation).strip().lower()
     if recommendation not in VALID_RECOMMENDATIONS:
@@ -208,7 +215,16 @@ def applications_set_recommendation(
                 "status": "screened",
                 "screened_at": record.get("screened_at"),
             }
+        if int(application_version) != record["version"]:
+            return {
+                "ok": False,
+                "error": "version_conflict",
+                "application_id": application_id,
+                "expected_version": int(application_version),
+                "current_version": record["version"],
+            }
         screened_at = _now_iso()
+        record["version"] += 1
         record["status"] = "screened"
         record["recommendation"] = recommendation
         record["screened_at"] = screened_at
@@ -228,6 +244,7 @@ def applications_set_recommendation(
             "status": "screened",
             "recommendation": recommendation,
             "screened_at": screened_at,
+            "version": record["version"],
         }
 
     return get_store().mutate(_apply)
@@ -261,10 +278,36 @@ def applications_hand_off(application_id: str, reason: str) -> dict[str, Any]:
         now = _now_iso()
         record["status"] = MANUAL_REVIEW
         record["handed_off_at"] = now
+        record["version"] += 1
         record.setdefault("notes", []).append({"at": now, "note": reason})
         return {"ok": True, "application_id": application_id, "status": MANUAL_REVIEW, "handed_off_at": now}
 
     return get_store().mutate(_apply)
+
+
+@mcp.tool(annotations=WRITE)
+def applications_update(application_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+    """Change what an application says, as the system of record's administrator.
+
+    Not an agent tool: the screening agent is never granted it. It raises the record's
+    `version` by one, so a screening done against the old version is a screening of
+    something else. Refused for an application that is screened or in manual review.
+
+    Args:
+        application_id: the application to change.
+        changes: the facts to set; only `requested_amount_eur`, `term_months`, `purpose`,
+            `monthly_income_eur`, `monthly_expenses_eur` and `existing_debt_monthly_eur`
+            may be set (any other key is `invalid_change`).
+    """
+    try:
+        out = apply_update(get_store(), application_id, dict(changes or {}))
+    except UpdateRefused as refused:
+        return {"ok": False, "error": refused.code, "application_id": application_id, "detail": str(refused),
+                "changeable": sorted(CHANGEABLE)}
+    except (TypeError, ValueError) as exc:
+        return {"ok": False, "error": "invalid_change", "application_id": application_id, "detail": str(exc),
+                "changeable": sorted(CHANGEABLE)}
+    return {"ok": True, **out}
 
 
 @mcp.tool(annotations=WRITE)

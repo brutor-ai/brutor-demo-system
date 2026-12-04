@@ -9,7 +9,8 @@
         {"id": "clear", "label": "Verdict: clear"},
         {"id": "review", "label": "Verdict: review"},
         {"id": "hit", "label": "Verdict: hit"}
-      ]
+      ],
+      "basis": {"require": ["record", "as_of", "ruleset"], "max_validity_seconds": 900}
     }
   ]
 }

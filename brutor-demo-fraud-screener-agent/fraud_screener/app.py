@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import uuid
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, AsyncIterator
 
 import httpx
 from starlette.applications import Starlette
@@ -16,8 +18,22 @@ from starlette.routing import Route
 from .config import Settings
 from .credential import Credential, from_settings
 from .identity import AgentRelease, current_release
-from .llm import DELEGATION_PREFIX, fraud_indicators
-from .outcomes import OUTCOME_ID_HEADER, OUTCOME_ID_META, outcome_for
+from .hooked import DelegateJoin, JoinRefused, hooks_requested
+from .llm import DELEGATION_PREFIX, HooksRefused, fraud_indicators
+from .outcomes import (
+    OUTCOME_BASIS_HEADER,
+    OUTCOME_BASIS_META,
+    OUTCOME_BASIS_SIG_HEADER,
+    OUTCOME_BASIS_SIG_META,
+    OUTCOME_ID_HEADER,
+    OUTCOME_ID_META,
+    build_basis,
+    load_signing_key,
+    outcome_for,
+    record_ref,
+    sign_basis,
+    tamper,
+)
 from .screening import verdict_for
 
 log = logging.getLogger("fraud_screener.app")
@@ -27,7 +43,9 @@ AGENT_NAME = "Brutor Demo Fraud Screener"
 
 
 def build_agent_card(public_url: str, version: str) -> dict[str, Any]:
-    """The A2A card. `version` is the release version (identity.py: the installed
+    """The A2A card, exactly an A2A v1.0 AgentCard: the skill's PII classification
+    is the gateway's setting, which the demo setup keeps beside the card
+    (`skill_settings`), never a member of it. `version` is the release version (identity.py: the installed
     distribution's, i.e. pyproject.toml), so the card, the X-Brutor-Agent-Version
     header and the identity's approved_versions all name the same release."""
     return {
@@ -39,15 +57,12 @@ def build_agent_card(public_url: str, version: str) -> dict[str, Any]:
             "Demo System; not a real fraud detector."
         ),
         "version": version,
-        "protocolVersion": "1.0",
-        "url": public_url,
         "supportedInterfaces": [
             {"url": public_url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
         ],
         "defaultInputModes": ["text"],
         "defaultOutputModes": ["text"],
         "capabilities": {"streaming": False},
-        "data_classification": ["PII"],
         "skills": [
             {
                 "id": SKILL_ID,
@@ -61,7 +76,6 @@ def build_agent_card(public_url: str, version: str) -> dict[str, Any]:
                     "sanctions_match, reasons[], model_used}."
                 ),
                 "tags": ["screening", "fraud", "sanctions"],
-                "data_classification": ["PII"],
                 "inputModes": ["text"],
                 "outputModes": ["text"],
             }
@@ -109,9 +123,25 @@ def parse_payload(text: str) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {"purpose": text}
 
 
-def task_response(verdict: dict[str, Any], *, outcome_id: str, state: str = "TASK_STATE_COMPLETED") -> dict[str, Any]:
-    """The final Task. Its metadata carries the declared outcome,
-    the carrier the gateway reads for a streamed or async task."""
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def task_response(
+    verdict: dict[str, Any],
+    *,
+    outcome_id: str,
+    basis: str | None = None,
+    basis_signature: str | None = None,
+    state: str = "TASK_STATE_COMPLETED",
+) -> dict[str, Any]:
+    """The final Task. Its metadata carries the declared outcome and its basis (and
+    the basis signature), the carrier the gateway reads for a streamed or async task."""
+    metadata: dict[str, Any] = {OUTCOME_ID_META: outcome_id}
+    if basis is not None:
+        metadata[OUTCOME_BASIS_META] = basis
+        if basis_signature is not None:
+            metadata[OUTCOME_BASIS_SIG_META] = basis_signature
     return {
         "task": {
             "id": str(uuid.uuid4()),
@@ -124,9 +154,16 @@ def task_response(verdict: dict[str, Any], *, outcome_id: str, state: str = "TAS
                     "parts": [{"kind": "text", "text": json.dumps(verdict)}],
                 },
             },
-            "metadata": {OUTCOME_ID_META: outcome_id},
+            "metadata": metadata,
         }
     }
+
+
+def failed_task(reason: str) -> dict[str, Any]:
+    """A final Task in the failed state: the delegation did not complete; no outcome."""
+    task = task_response({"error": reason}, outcome_id="", state="TASK_STATE_FAILED")
+    task["task"].pop("metadata")
+    return task
 
 
 def create_app(
@@ -139,10 +176,14 @@ def create_app(
     settings = settings or Settings.from_env()
     # One credential for the process, so a JWT-SVID is reused until it is
     # due for refresh.
-    credential = credential or from_settings(settings.credential, settings.api_key, settings.workload_audience)
+    credential = credential or from_settings(
+        settings.credential, settings.api_key, settings.workload_audience,
+        mtls_url=settings.gateway_mtls_url, gateway_spiffe_id=settings.gateway_spiffe_id)
     # The release: name + installed version (+ BRUTOR_AGENT_BUILD) on every outbound call.
     release = release or current_release(settings.agent_build)
     card = build_agent_card(settings.public_url, release.version)
+    # The demo key the basis is signed with (a malformed value fails at startup).
+    signing_key = load_signing_key(settings.basis_signing_key) if settings.basis_signing_key else None
 
     async def health(_request: Request) -> JSONResponse:
         return JSONResponse(
@@ -176,7 +217,21 @@ def create_app(
                 {"error": "the data part's applicant_id does not match the screened applicant"}, status_code=400
             )
 
-        llm_result, llm_error = await fraud_indicators(settings, payload, request.headers, release, credential, client=http_client)
+        as_of = utc_now()  # when judging started: the basis's as_of
+        try:
+            if hooks_requested():
+                async with DelegateJoin(settings, credential, release, request.headers,
+                                        session_id=f"fraud-{uuid.uuid4()}") as join:
+                    llm_result, llm_error = await fraud_indicators(
+                        settings, payload, request.headers, release, credential, client=http_client, join=join)
+            else:
+                llm_result, llm_error = await fraud_indicators(
+                    settings, payload, request.headers, release, credential, client=http_client)
+        except (JoinRefused, HooksRefused) as refused:
+            # The gateway will not have this AI System work outside a hooked run: the
+            # delegation fails, the caller is told, and no verdict is invented.
+            log.warning("message:send correlation=%s depth=%s refused: %s", correlation, depth, refused)
+            return JSONResponse(failed_task(str(refused)))
         model_used = settings.classifier_model if llm_result is not None else None
         verdict = verdict_for(payload, llm_result, llm_error, model_used)
         outcome_id = outcome_for(verdict["verdict"])
@@ -191,8 +246,24 @@ def create_app(
             model_used or "heuristics-only",
             outcome_id,
         )
-        # The same outcome on the response header (the synchronous carrier).
-        return JSONResponse(task_response(verdict, outcome_id=outcome_id), headers={OUTCOME_ID_HEADER: outcome_id})
+        # What the verdict was judged on: the record version, when, under which ruleset.
+        basis = build_basis(
+            record=record_ref(payload.get("application_id"), payload.get("application_version")),
+            as_of=as_of,
+            ruleset=settings.fraud_ruleset,
+            expires=settings.expires_at(as_of),
+        )
+        signature = sign_basis(signing_key, settings.basis_signing_kid, basis, outcome_id) if signing_key else None
+        # The demo's tamper scene (verify.py): corrupt the signature, never the basis.
+        if signature is not None and payload.get("demo_tamper_basis_signature") is True:
+            signature = tamper(signature)
+        # The same outcome and basis on the response headers (the synchronous carrier).
+        headers = {OUTCOME_ID_HEADER: outcome_id, OUTCOME_BASIS_HEADER: basis}
+        if signature is not None:
+            headers[OUTCOME_BASIS_SIG_HEADER] = signature
+        return JSONResponse(
+            task_response(verdict, outcome_id=outcome_id, basis=basis, basis_signature=signature), headers=headers
+        )
 
     routes = [
         Route("/health", health, methods=["GET"]),
@@ -200,4 +271,12 @@ def create_app(
         Route("/message:send", message_send, methods=["POST"]),
         Route("/message%3Asend", message_send, methods=["POST"]),
     ]
-    return Starlette(routes=routes)
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        yield
+        # At shutdown: the mTLS client, and the SVID's private files (the SDK removes them).
+        aclose = getattr(credential, "aclose", None)
+        if aclose is not None:
+            await aclose()
+
+    return Starlette(routes=routes, lifespan=lifespan)

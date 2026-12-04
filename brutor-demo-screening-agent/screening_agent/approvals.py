@@ -1,13 +1,19 @@
 """Pending approval store and resolution (DESIGN.md section 4, human oversight).
 
 When applications_set_recommendation comes back HTTP 202 approval_required,
-the record node stores {application_id, approval_id, tool_args, run_id} here.
-On every tick resolve_pending() polls each entry:
+the record node stores {application_id, approval_id, tool_args, run_id,
+run_handle, run_handle_received_at} here: the hold is bound to the run it was
+raised in, and the store keeps that run's latest handle. On every tick
+resolve_pending() polls each entry:
 
-    approved  -> new run bds-<application_id>-approval-<ulid>, one step
-                 apply_approved_decision, the identical tool call with
-                 X-Approval-Token, Run-End completed / Outcome-Id
-                 application_processed.underwriter_decision_applied
+    approved  -> the held run is RE-JOINED: one step apply_approved_decision,
+                 the identical tool call with X-Approval-Token, Run-End
+                 completed / Outcome-Id
+                 application_processed.underwriter_decision_applied. The call
+                 echoes the held run's handle while it is fresh (it opens for
+                 24 hours after it was issued); past that it sends no run
+                 header and the approval token, bound to the held run, joins
+                 it. A token presented in another run is refused.
     rejected  -> applications_hand_off in its own short run (Run-End
                  completed / Outcome-Id application_processed.sent_to_manual_review):
                  the application leaves the pending set as
@@ -17,11 +23,18 @@ On every tick resolve_pending() polls each entry:
                  (no token) in run bds-<application_id>-rehold-<ulid>, step
                  reraise_approval, closed Run-End completed / Outcome-Id
                  application_processed.underwriter_hold_renewed; the gateway
-                 answers 202 with a new approval id,
-                 which replaces the old one. The application is never
+                 answers 202 with a new approval id, bound to that run, which
+                 replaces the old one with its run. The application is never
                  re-screened while it is held, so the Tool Approvals queue
                  always holds the current decision until a human acts.
     pending   -> kept for the next tick
+
+Every short run of its own (notes, hand-offs, re-raised holds) is opened with
+POST /v1/runs: its one call is a protected action once the data scope is
+enforced, so it carries the run handle from the start.
+
+The run handle is kept in the store's file (created 0600 in DATA_DIR) only so
+the approved retry can echo it; it is never logged.
 
 An approved decision that cannot be applied is retried on later ticks; only
 application-class failures (failures.py) count toward MAX_APPLY_ATTEMPTS, so a
@@ -40,7 +53,7 @@ from typing import Any, Callable
 
 from .config import Settings
 from .failures import classify_failure
-from .gateway import ApprovalRequired, Gateway, GatewayError, ToolError, new_ulid
+from .gateway import ApprovalRequired, Gateway, GatewayError, HeldRun, ToolError, new_ulid, raise_for_version_conflict
 from .outcomes import SENT_TO_MANUAL_REVIEW, UNDERWRITER_DECISION_APPLIED, UNDERWRITER_HOLD_CLOSED, UNDERWRITER_HOLD_RENEWED
 
 log = logging.getLogger("screening_agent.approvals")
@@ -86,15 +99,16 @@ class PendingApprovals:
     def save(self, entries: list[dict[str, Any]]) -> None:
         _atomic_write(self.path, entries)
 
-    def add(self, application_id: str, approval_id: str, tool_args: dict[str, Any], run_id: str) -> dict[str, Any]:
+    def add(self, application_id: str, approval_id: str, tool_args: dict[str, Any], run: HeldRun) -> dict[str, Any]:
         """One hold per application: a new hold replaces any earlier entry for
-        the same application id (the earlier approval expires on its own)."""
+        the same application id (the earlier approval expires on its own).
+        `run` is the run the hold was raised in."""
         entries = [e for e in self.load() if e.get("approval_id") != approval_id and e.get("application_id") != application_id]
         entry = {
             "application_id": application_id,
             "approval_id": approval_id,
             "tool_args": tool_args,
-            "run_id": run_id,
+            **run_fields(run),
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "apply_attempts": 0,
             "reraise_count": 0,
@@ -122,6 +136,22 @@ class PendingApprovals:
         return {str(e.get("application_id")) for e in self.load()}
 
 
+def run_fields(run: HeldRun) -> dict[str, Any]:
+    """The run of a hold, as a store entry keeps it."""
+    return {"run_id": run.run_id, "run_handle": run.handle, "run_handle_received_at": run.handle_received_at}
+
+
+def held_run(entry: dict[str, Any]) -> HeldRun:
+    """The run a stored hold was raised in."""
+    at = entry.get("run_handle_received_at")
+    handle = entry.get("run_handle")
+    return HeldRun(
+        str(entry.get("run_id") or f"bds-{entry.get('application_id')}-held"),
+        handle if isinstance(handle, str) else None,
+        float(at) if isinstance(at, (int, float)) else None,
+    )
+
+
 def note_run(
     gw: Gateway,
     settings: Settings,
@@ -137,6 +167,7 @@ def note_run(
     on the same call with `outcome_id`. Returns the run id."""
     run_id = f"bds-{application_id}-{suffix}-{new_ulid()}"
     with gw.run(run_id, scope={"application": application_id}):
+        gw.open_run()
         gw.mcp_call(
             settings.applications_mcp_server_id,
             "applications_add_note",
@@ -167,6 +198,7 @@ def hand_off_run(
     Returns the run id; raises when the application could not be handed off."""
     run_id = f"bds-{application_id}-{suffix}-{new_ulid()}"
     with gw.run(run_id, scope={"application": application_id}):
+        gw.open_run()
         out = gw.mcp_call(
             settings.applications_mcp_server_id,
             HAND_OFF_TOOL,
@@ -183,13 +215,15 @@ def hand_off_run(
 
 
 def apply_approved(gw: Gateway, settings: Settings, entry: dict[str, Any], token: str) -> str:
-    """Re-issue the identical applications_set_recommendation with the token
-    in a new short run. Returns the run id. Raises on failure."""
+    """Re-issue the identical applications_set_recommendation with the token,
+    as a step of the held run (the approval is bound to it). Returns the run
+    id. Raises on failure; a re-hold raises ApprovalRequired with `run` set to
+    the held run as it now stands."""
     application_id = str(entry["application_id"])
-    run_id = f"bds-{application_id}-approval-{new_ulid()}"
-    with gw.run(run_id, scope={"application": application_id}):
+    held = held_run(entry)
+    with gw.run(held.run_id, scope={"application": application_id}, resume=held) as ctx:
         try:
-            gw.mcp_call(
+            result = gw.mcp_call(
                 settings.applications_mcp_server_id,
                 "applications_set_recommendation",
                 dict(entry["tool_args"]),
@@ -199,22 +233,30 @@ def apply_approved(gw: Gateway, settings: Settings, entry: dict[str, Any], token
                 outcome_id=UNDERWRITER_DECISION_APPLIED,
                 approval_token=token,
             )
+            raise_for_version_conflict(result, "applications_set_recommendation")
+        except ApprovalRequired as again:
+            again.run = ctx.held()
+            raise
         except Exception:
             gw.end_run("errored")
             raise
-    log.info("run=%s state=completed outcome=%s application=%s approval=%s", run_id, UNDERWRITER_DECISION_APPLIED, application_id, entry["approval_id"])
-    return run_id
+    log.info("run=%s state=completed outcome=%s application=%s approval=%s (the held run, %s)",
+             ctx.label(), UNDERWRITER_DECISION_APPLIED, application_id, entry["approval_id"],
+             "its handle echoed" if held.fresh_handle() else "joined by the approval token")
+    return held.run_id
 
 
-def reraise_hold(gw: Gateway, settings: Settings, entry: dict[str, Any]) -> str | None:
+def reraise_hold(gw: Gateway, settings: Settings, entry: dict[str, Any]) -> ApprovalRequired | None:
     """Re-issue the identical applications_set_recommendation call (no token)
-    so the gateway opens a fresh approval. Returns the new approval id, or
-    None when the call went through without a hold (the policy changed):
-    the caller then treats the decision as applied. Raises on other errors."""
+    in a run of its own so the gateway opens a fresh approval. Returns the
+    new hold (its `run` the re-hold run), or None when the call went through
+    without a hold (the policy changed): the caller then treats the decision
+    as applied. Raises on other errors."""
     application_id = str(entry["application_id"])
     run_id = f"bds-{application_id}-rehold-{new_ulid()}"
-    with gw.run(run_id, scope={"application": application_id}):
+    with gw.run(run_id, scope={"application": application_id}) as ctx:
         try:
+            gw.open_run()
             gw.mcp_call(
                 settings.applications_mcp_server_id,
                 "applications_set_recommendation",
@@ -225,15 +267,15 @@ def reraise_hold(gw: Gateway, settings: Settings, entry: dict[str, Any]) -> str 
                 outcome_id=UNDERWRITER_HOLD_RENEWED,
             )
         except ApprovalRequired as held:
-            log.info("run=%s state=completed outcome=%s application=%s approval=%s (re-raised from %s)", run_id, UNDERWRITER_HOLD_RENEWED, application_id, held.approval_id, entry.get("approval_id"))
-            return held.approval_id
+            held.run = ctx.held()
+            log.info("run=%s state=completed outcome=%s application=%s approval=%s (re-raised from %s)", ctx.label(), UNDERWRITER_HOLD_RENEWED, application_id, held.approval_id, entry.get("approval_id"))
+            return held
         except Exception:
             gw.end_run("errored")
             raise
-    # No 202: the call was recorded outright. The run closed on the header as
-    # underwriter_hold_renewed because we expected a hold; an MCP-only run has
-    # no derived root, so the outcome cannot be corrected after the fact.
-    log.warning("run=%s re-raise for application=%s was recorded without a hold; treating as applied", run_id, application_id)
+    # No 202: the call was recorded outright, and the run closed on the header
+    # as underwriter_hold_renewed because a hold was expected.
+    log.warning("run=%s re-raise for application=%s was recorded without a hold; treating as applied", ctx.label(), application_id)
     return None
 
 
@@ -256,12 +298,36 @@ def resolve_pending(
             log.warning("approval=%s poll failed: %s", approval_id, exc)
             counts["errored"] += 1
             continue
+        # The gateway's poll contract: `decision` is what a person decided
+        # (pending | approved | rejected | expired | unknown); `status` is the
+        # row state, where `consumed` also means approved (token redeemed).
+        # Branch on `decision`, never on `status`.
         status = str(poll.get("status", "")).lower()
-        if status == "pending":
+        decision = str(poll.get("decision", "")).lower()
+        if decision == "pending":
             counts["pending"] += 1
             continue
-        if status == "approved":
+        if decision == "approved":
             token = poll.get("approval_token")
+            if not token and status == "consumed":
+                # Approved and the token already redeemed, but this agent never
+                # recorded the answer. The hold was decided: never open another.
+                # Hand the application to a person to confirm what was applied.
+                try:
+                    _safe_hand_off(
+                        gw,
+                        settings,
+                        application_id,
+                        f"Underwriter approved the hold (approval id {approval_id}) and its token was already "
+                        f"redeemed, but the outcome was not recorded here; handed off to manual underwriting to confirm.",
+                        suffix="approval",
+                    )
+                finally:
+                    store.remove(approval_id)
+                counts["handed_off"] += 1
+                if on_event:
+                    on_event("consumed", {"application_id": application_id, "approval_id": approval_id})
+                continue
             if not token:
                 log.warning("approval=%s approved but no token returned yet; retrying next tick", approval_id)
                 counts["pending"] += 1
@@ -269,9 +335,10 @@ def resolve_pending(
             try:
                 run_id = apply_approved(gw, settings, entry, str(token))
             except ApprovalRequired as exc:
-                # The token was not honoured; a fresh hold was opened. Track it instead.
+                # The token was not honoured; a fresh hold was opened in the
+                # held run. Track it instead.
                 log.warning("approval=%s re-held as %s", approval_id, exc.approval_id)
-                _replace_approval(store, entry, exc.approval_id)
+                _replace_approval(store, entry, exc)
                 counts["pending"] += 1
                 continue
             except Exception as exc:
@@ -295,7 +362,7 @@ def resolve_pending(
             if on_event:
                 on_event("approved", {"application_id": application_id, "approval_id": approval_id, "run_id": run_id})
             continue
-        if status == "rejected":
+        if decision == "rejected":
             try:
                 _safe_hand_off(
                     gw,
@@ -312,8 +379,15 @@ def resolve_pending(
             if on_event:
                 on_event("rejected", {"application_id": application_id, "approval_id": approval_id})
             continue
-        # expired, not_found or anything else: the human never decided. Keep the
-        # application held by re-raising the identical call, never re-screen it.
+        if decision not in ("expired", "not_found"):
+            # Any value the contract does not list fails closed: change nothing
+            # and never open a hold for a decision this agent cannot read.
+            log.error("approval=%s unrecognised poll answer (decision=%r status=%r); leaving it untouched", approval_id, decision, status)
+            counts["errored"] += 1
+            continue
+        # expired (or gone, the gateway answers 404): the human never decided.
+        # Keep the application held by re-raising the identical call, never
+        # re-screen it.
         reraise_count = int(entry.get("reraise_count", 0))
         if settings.reraise_max and reraise_count >= settings.reraise_max:
             log.warning("approval=%s expired %d times (RERAISE_MAX=%d); handing off application=%s", approval_id, reraise_count, settings.reraise_max, application_id)
@@ -333,29 +407,33 @@ def resolve_pending(
                 on_event("expired", {"application_id": application_id, "approval_id": approval_id})
             continue
         try:
-            new_id = reraise_hold(gw, settings, entry)
+            rehold = reraise_hold(gw, settings, entry)
         except Exception as exc:
             log.error("approval=%s expired (%s) and re-raise failed; will retry next tick: %s", approval_id, status, exc)
             counts["errored"] += 1
             continue
-        if new_id is None:
+        if rehold is None:
             store.remove(approval_id)
             counts["applied_without_hold"] += 1
             if on_event:
                 on_event("approved", {"application_id": application_id, "approval_id": approval_id, "run_id": None})
             continue
-        _replace_approval(store, entry, new_id, reraised=True)
+        _replace_approval(store, entry, rehold, reraised=True)
         counts["reraised"] += 1
         if on_event:
-            on_event("reraised", {"application_id": application_id, "approval_id": new_id, "previous_approval_id": approval_id})
+            on_event("reraised", {"application_id": application_id, "approval_id": rehold.approval_id, "previous_approval_id": approval_id})
     return counts
 
 
-def _replace_approval(store: PendingApprovals, entry: dict[str, Any], new_approval_id: str, *, reraised: bool = False) -> None:
-    """Swap the approval id on a stored entry, keeping the identical tool args."""
+def _replace_approval(store: PendingApprovals, entry: dict[str, Any], held: ApprovalRequired, *, reraised: bool = False) -> None:
+    """Swap the approval on a stored entry for the new hold, keeping the
+    identical tool args. The new hold is bound to the run it was raised in
+    (`held.run`), which the entry now names."""
     old_id = str(entry.get("approval_id"))
     updated = dict(entry)
-    updated["approval_id"] = new_approval_id
+    updated["approval_id"] = held.approval_id
+    if held.run is not None:
+        updated.update(run_fields(held.run))
     updated["previous_approval_id"] = old_id
     updated["reraised_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     if reraised:

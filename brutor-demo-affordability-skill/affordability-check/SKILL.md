@@ -1,8 +1,11 @@
 ---
 name: affordability-check
 description: Deterministic affordability assessment for a consumer loan application. Computes the annuity installment, debt-to-income ratios and disposable income, and classifies the application as comfortable, tight or unaffordable under the Borealis affordability policy.
-version: 1.0.0
-tags: [credit, affordability, policy, deterministic, borealis-demo]
+license: Proprietary
+compatibility: Python 3 standard library only; no network access
+metadata:
+  author: borealis-demo
+  policy-version: "2026.09"
 ---
 
 # Affordability Check

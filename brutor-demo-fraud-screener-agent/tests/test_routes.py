@@ -49,7 +49,8 @@ def test_response_shape_exact(client):
     assert set(body) == {"task"}
     task = body["task"]
     assert set(task) == {"id", "contextId", "status", "metadata"}
-    assert task["metadata"] == {"brutor.outcome.id": "screening_completed.clear"}
+    assert set(task["metadata"]) == {"brutor.outcome.id", "brutor.outcome.basis"}
+    assert task["metadata"]["brutor.outcome.id"] == "screening_completed.clear"
     assert r.headers["x-brutor-outcome-id"] == "screening_completed.clear"
     assert set(task["status"]) == {"state", "message"}
     verdict = json.loads(task["status"]["message"]["parts"][0]["text"])

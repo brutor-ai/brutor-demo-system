@@ -20,7 +20,7 @@ def test_list_pending_and_get(store):
     pending = json.loads(server.applications_list_pending(limit=2))
     assert len(pending) == 2
     assert pending == server.list_pending(limit=2)
-    assert set(pending[0]) == {"application_id", "received_at", "amount_eur", "purpose_short"}
+    assert set(pending[0]) == {"application_id", "received_at", "amount_eur", "version", "purpose_short"}
     full = server.applications_get(created[0]["application_id"])
     assert full["applicant"]["full_name"]
     assert full["status"] == "received"
@@ -36,6 +36,7 @@ def test_set_recommendation_once(store):
         application_id=app_id, recommendation="approve", amount_eur=created[0]["requested_amount_eur"],
         rationale="all checks passed", risk_band="low", affordability_class="comfortable",
         fraud_verdict="clear", customer_letter=LETTER,
+        application_version=1,
     )
     first = server.applications_set_recommendation(**args)
     assert first["ok"] is True and first["status"] == "screened" and first["screened_at"]
@@ -58,12 +59,12 @@ def test_set_recommendation_validates(store):
     created = _seed(store, 1)
     bad = server.applications_set_recommendation(
         application_id=created[0]["application_id"], recommendation="maybe", amount_eur=1,
-        rationale="", risk_band="", affordability_class="", fraud_verdict="", customer_letter="",
+        rationale="", risk_band="", affordability_class="", fraud_verdict="", customer_letter="", application_version=1,
     )
     assert bad["ok"] is False and bad["error"] == "invalid_recommendation"
     missing = server.applications_set_recommendation(
         application_id="APP-00000000-0000", recommendation="refer", amount_eur=1,
-        rationale="", risk_band="", affordability_class="", fraud_verdict="", customer_letter="",
+        rationale="", risk_band="", affordability_class="", fraud_verdict="", customer_letter="", application_version=1,
     )
     assert missing["error"] == "not_found"
 
@@ -81,6 +82,7 @@ def test_add_note_and_stats(store):
     server.applications_set_recommendation(
         application_id=app_id, recommendation="decline", amount_eur=5, rationale="r",
         risk_band="high", affordability_class="unaffordable", fraud_verdict="clear", customer_letter=LETTER,
+        application_version=1,
     )
     stats = server.applications_stats()
     assert stats["total"] == 2
@@ -94,11 +96,14 @@ def test_tool_annotations_mark_reads_as_read_only(store):
     assert set(tools) == {
         "applications_list_pending", "applications_get", "applications_set_recommendation",
         "applications_add_note", "applications_stats", "applications_hand_off",
+        "applications_update",
     }
     for name in ("applications_list_pending", "applications_get", "applications_stats"):
         assert tools[name].annotations.readOnlyHint is True, name
-    for name in ("applications_set_recommendation", "applications_add_note", "applications_hand_off"):
+    for name in ("applications_set_recommendation", "applications_add_note", "applications_hand_off",
+                 "applications_update"):
         assert tools[name].annotations.readOnlyHint is False, name
+    assert set(tools["applications_update"].inputSchema["required"]) == {"application_id", "changes"}
     assert tools["applications_hand_off"].annotations.idempotentHint is True
     assert set(tools["applications_hand_off"].inputSchema["required"]) == {"application_id", "reason"}
     # the cursor is optional: a first-page call is unchanged
@@ -193,6 +198,7 @@ def test_hand_off_leaves_the_pending_set(store):
     refused = server.applications_set_recommendation(
         application_id=app_id, recommendation="approve", amount_eur=1, rationale="r",
         risk_band="low", affordability_class="comfortable", fraud_verdict="clear", customer_letter=LETTER,
+        application_version=1,
     )
     assert refused["ok"] is False and refused["error"] == "in_manual_review"
     assert server.applications_stats()["by_status"] == {"received": 2, "screened": 0, "needs_manual_review": 1}
@@ -201,6 +207,7 @@ def test_hand_off_leaves_the_pending_set(store):
     server.applications_set_recommendation(
         application_id=screened, recommendation="approve", amount_eur=1, rationale="r",
         risk_band="low", affordability_class="comfortable", fraud_verdict="clear", customer_letter=LETTER,
+        application_version=1,
     )
     assert server.applications_hand_off(screened, "x")["error"] == "already_screened"
     assert server.applications_hand_off("APP-19700101-0001", "x")["error"] == "not_found"
@@ -217,6 +224,7 @@ def test_requeue_moves_manual_review_back_to_received(store, capsys):
     server.applications_set_recommendation(
         application_id=ids[3], recommendation="approve", amount_eur=1, rationale="r",
         risk_band="low", affordability_class="comfortable", fraud_verdict="clear", customer_letter=LETTER,
+        application_version=1,
     )
     out = requeue.requeue(store, [ids[0], ids[3], "APP-19700101-0001"])
     assert out == {"requeued": [ids[0]], "not_found": ["APP-19700101-0001"], "not_in_manual_review": {ids[3]: "screened"}}
@@ -232,3 +240,62 @@ def test_requeue_moves_manual_review_back_to_received(store, capsys):
     assert requeue.main(["--data-dir", str(store.data_dir), "APP-19700101-0001"]) == 1
     with pytest.raises(SystemExit):
         requeue.main(["--data-dir", str(store.data_dir)])
+
+
+ARGS = dict(
+    recommendation="approve", amount_eur=1, rationale="r", risk_band="low",
+    affordability_class="comfortable", fraud_verdict="clear", customer_letter=LETTER,
+)
+
+
+def test_version_starts_at_one_and_is_listed(store):
+    created = _seed(store, 2)
+    assert all(a["version"] == 1 for a in created)
+    assert server.applications_get(created[0]["application_id"])["version"] == 1
+    assert all(i["version"] == 1 for i in json.loads(server.applications_list_pending()))
+
+
+def test_writes_bump_the_version_except_notes(store):
+    created = _seed(store, 3)
+    a, b, c = (x["application_id"] for x in created)
+    server.applications_add_note(a, "approval hold")
+    assert server.applications_get(a)["version"] == 1
+    out = server.applications_update(a, {"term_months": 48})
+    assert out["ok"] is True and out["version"] == 2
+    assert server.applications_get(a)["term_months"] == 48
+    assert server.applications_hand_off(b, "x")["ok"] is True
+    assert server.applications_get(b)["version"] == 2
+    ok = server.applications_set_recommendation(application_id=c, application_version=1, **ARGS)
+    assert ok["ok"] is True and ok["version"] == 2
+
+
+def test_version_conflict_exact_body(store):
+    app_id = _seed(store, 1)[0]["application_id"]
+    server.applications_update(app_id, {"requested_amount_eur": 9000})
+    res = server.applications_set_recommendation(application_id=app_id, application_version=1, **ARGS)
+    assert res == {
+        "ok": False, "error": "version_conflict", "application_id": app_id,
+        "expected_version": 1, "current_version": 2,
+    }
+    assert server.applications_get(app_id)["status"] == "received"
+    assert server.applications_set_recommendation(application_id=app_id, application_version=2, **ARGS)["ok"]
+
+
+def test_approval_note_then_identical_reissue_succeeds(store):
+    app_id = _seed(store, 1)[0]["application_id"]
+    server.applications_add_note(app_id, "held for approval")
+    assert server.applications_set_recommendation(application_id=app_id, application_version=1, **ARGS)["ok"]
+
+
+def test_update_validates(store):
+    created = _seed(store, 2)
+    a, b = created[0]["application_id"], created[1]["application_id"]
+    bad = server.applications_update(a, {"status": "screened"})
+    assert bad["ok"] is False and bad["error"] == "invalid_change"
+    assert server.applications_update(a, {})["error"] == "invalid_change"
+    assert server.applications_update("APP-19700101-0001", {"term_months": 12})["error"] == "not_found"
+    assert server.applications_get(a)["version"] == 1
+    server.applications_hand_off(b, "x")
+    assert server.applications_update(b, {"term_months": 12})["error"] == "not_updatable"
+    server.applications_set_recommendation(application_id=a, application_version=1, **ARGS)
+    assert server.applications_update(a, {"term_months": 12})["error"] == "not_updatable"

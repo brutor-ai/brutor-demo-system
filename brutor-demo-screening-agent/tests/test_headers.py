@@ -219,24 +219,37 @@ def test_the_poll_fold_plumbing_is_gone():
 
 
 # -- end_run body ----------------------------------------------------------------
+ROOT = "01FAKEROOTCLOSING000000000"
+
+
 def _closing_gateway(settings, fake):
+    """A run that holds a handle the fake issued (as if a call had answered)."""
     gw = fake.gateway(settings)
     gw.begin_run("bds-APP-1-X")
-    gw.ctx.derived_root = "root-derived-0001"
+    fake.root_names[ROOT] = "bds-APP-1-X"
+    assert gw.ctx.keep(fake.issue(ROOT))
     return gw
 
 
 def test_end_run_sends_state_and_outcome_id(settings, fake):
     gw = _closing_gateway(settings, fake)
     assert gw.end_run("completed", "application_processed.held_for_underwriter") is True
-    assert fake.run_ends == [{"root": "root-derived-0001", "body": {"state": "completed", "outcome_id": "application_processed.held_for_underwriter"}}]
-    assert gw.ctx.closed
+    assert fake.run_ends == [{"root": ROOT, "body": {"state": "completed", "outcome_id": "application_processed.held_for_underwriter"}}]
+    assert fake.calls[-1].path == f"/v1/runs/{gw.ctx.handle}/end"
+    assert gw.ctx.closed and gw.ctx.root == ROOT
 
 
 def test_end_run_without_outcome_sends_state_only(settings, fake):
     gw = _closing_gateway(settings, fake)
     assert gw.end_run("errored") is True
-    assert fake.run_ends == [{"root": "root-derived-0001", "body": {"state": "errored"}}]
+    assert fake.run_ends == [{"root": ROOT, "body": {"state": "errored"}}]
+
+
+def test_end_run_without_a_handle_sends_nothing(settings, fake, caplog):
+    gw = fake.gateway(settings)
+    gw.begin_run("bds-APP-1-X")
+    assert gw.end_run("errored") is False
+    assert fake.calls == [] and "holds no run handle" in caplog.text
 
 
 @pytest.mark.parametrize(

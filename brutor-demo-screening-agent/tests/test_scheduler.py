@@ -20,6 +20,7 @@ import pytest
 from screening_agent.__main__ import main as agent_main
 from screening_agent.approvals import PendingApprovals
 from screening_agent.failures import Failure, FailureClass
+from screening_agent.gateway import HeldRun
 from screening_agent.scheduler import RetryFileError, RetryTracker, Scheduler
 from tests.fake_gateway import POLICY_UNAVAILABLE, RUN_ABORTED_MESSAGE, SAMPLE_APPLICATION, skill_policy_denied
 
@@ -148,10 +149,10 @@ def test_an_outage_probe_is_a_no_work_poll_beside_a_failed_screening(settings, f
     summary = sched.tick()
     assert summary["tick_outcome"] == "applications_dispatched"
     assert [(p["application_id"], p["state"], p["outcome"]) for p in summary["processed"]] == [(ids[0], "errored", None)]
-    probe = fake.calls[before:]
+    probe = [c for c in fake.calls[before:] if c.kind in ("mcp", "llm", "a2a")]
     runs: dict[str, list] = {}
     for c in probe:
-        runs.setdefault(c.run_id, []).append(c)
+        runs.setdefault(fake.name_of(c), []).append(c)
     tick_id, app_id = list(runs)
     # the tick run: page + closing call, nothing else, closed before the screening started
     assert tick_id.startswith("bds-tick-")
@@ -159,11 +160,14 @@ def test_an_outage_probe_is_a_no_work_poll_beside_a_failed_screening(settings, f
     assert probe[: len(runs[tick_id])] == runs[tick_id]
     assert runs[tick_id][-1].headers["x-brutor-run-end"] == "completed"
     assert runs[tick_id][-1].outcome_id == "applications_dispatched"
-    # the screening run: its own id, failed at the model call, no close, no outcome
-    assert app_id == summary["processed"][0]["run_id"] and app_id.startswith(f"bds-{ids[0]}-")
+    # the screening run: opened with POST /v1/runs, failed at the model call, no outcome
+    processed = summary["processed"][0]
+    assert app_id.startswith("opened-") and processed["root"] == runs[app_id][0].root
+    assert processed["run_id"].startswith(f"bds-{ids[0]}-")
     assert [c.kind for c in runs[app_id]] == ["mcp", "mcp", "mcp", "mcp", "llm"]
     assert not any("x-brutor-run-end" in c.headers or c.outcome_id for c in runs[app_id])
-    assert fake.run_ends == []  # the model never answered: no derived root to close with
+    # the run holds a handle, so it is closed errored explicitly
+    assert fake.run_ends == [{"root": processed["root"], "body": {"state": "errored"}}]
 
 
 def test_a_failing_listing_errors_the_tick_run(settings, fake, tmp_path):
@@ -193,7 +197,9 @@ def test_a_successful_empty_poll_reports_no_applications_available(settings, fak
     assert summary["processed"] == [] and "error" not in summary
     assert summary["tick_outcome"] == "no_applications_available"
     page, close = fake.calls
-    assert page.run_id == close.run_id and page.run_id.startswith("bds-tick-")
+    # named by its id on the first call, by the handle the gateway returned on the next
+    assert page.root == close.root and page.run_id.startswith("bds-tick-")
+    assert close.run_id == fake.issued[page.root][0]
     assert page.body["params"]["arguments"] == {"limit": settings.list_limit}
     assert "x-brutor-run-end" not in page.headers and page.outcome_id is None
     assert close.body["params"]["arguments"] == {"limit": 1}
@@ -202,7 +208,7 @@ def test_a_successful_empty_poll_reports_no_applications_available(settings, fak
     assert {c.kind for c in fake.calls} == {"mcp"}
     # a second tick is a second run
     sched.tick()
-    assert len({c.run_id for c in fake.calls}) == 2
+    assert len({c.root for c in fake.calls}) == 2
 
 
 def test_a_tick_that_finds_work_reports_applications_dispatched_and_closes_first(settings, fake, tmp_path):
@@ -213,7 +219,7 @@ def test_a_tick_that_finds_work_reports_applications_dispatched_and_closes_first
     assert summary["tick_outcome"] == "applications_dispatched"
     assert [p["application_id"] for p in summary["processed"]] == ids[:2]
     assert [p["outcome"] for p in summary["processed"]] == ["application_processed.loan_approved"] * 2
-    tick_calls = [c for c in fake.calls if c.run_id.startswith("bds-tick-")]
+    tick_calls = [c for c in fake.calls if (fake.name_of(c) or "").startswith("bds-tick-")]
     assert fake.calls[:2] == tick_calls  # the tick run closed before any screening began
     assert tick_calls[-1].outcome_id == "applications_dispatched"
     assert {p["run_id"].split("-")[1] for p in summary["processed"]} == {"APP"}
@@ -280,7 +286,7 @@ def test_application_failures_skip_after_three_and_hand_off(settings, fake, tmp_
     assert entry["handed_off"] is True and entry["failure_kind"] == "content_blocked" and entry["attempts"] == 3
     assert fake.status_of(bad) == "needs_manual_review"
     [hand_off] = [c for c in fake.calls if c.tool == "applications_hand_off"]
-    assert hand_off.run_id.startswith(f"bds-{bad}-giveup-")
+    assert hand_off.sent_handle and fake.name_of(hand_off).startswith("opened-")  # a run of its own, opened
     assert hand_off.headers["x-brutor-step-id"] == "give_up"
     assert hand_off.headers["x-brutor-run-end"] == "completed"
     assert hand_off.outcome_id == "application_processed.sent_to_manual_review"
@@ -352,7 +358,7 @@ def test_failed_hand_off_is_retried_next_tick(settings, fake, tmp_path):
 
 # -- starvation -----------------------------------------------------------------
 def _hold(store: PendingApprovals, fake, app_id: str) -> None:
-    store.add(app_id, f"apr-{app_id}", {"application_id": app_id, "recommendation": "decline", "amount_eur": 9000}, f"bds-{app_id}")
+    store.add(app_id, f"apr-{app_id}", {"application_id": app_id, "recommendation": "decline", "amount_eur": 9000}, HeldRun(f"bds-{app_id}"))
     fake.approval_statuses[f"apr-{app_id}"] = {"status": "pending"}
 
 
@@ -384,7 +390,7 @@ def test_a_full_window_of_held_and_skipped_applications_does_not_starve_new_ones
     assert all(c.body["params"]["arguments"]["limit"] == 100 for c in pages)
     # both pages and the closing call are the tick's own run; each new
     # application is screened in a run of its own
-    assert len({c.run_id for c in listing}) == 1 and listing[0].run_id.startswith("bds-tick-")
+    assert len({c.root for c in listing}) == 1 and fake.name_of(listing[0]).startswith("bds-tick-")
     assert not any("x-brutor-run-end" in c.headers for c in pages)
     assert close.body["params"]["arguments"] == {"limit": 1}
     assert close.headers["x-brutor-run-end"] == "completed" and close.outcome_id == "applications_dispatched"
@@ -403,7 +409,7 @@ def test_paging_is_bounded(settings, fake, tmp_path):
     listing = [c for c in fake.calls if c.tool == "applications_list_pending"]
     assert len(listing) == 4 and listing[-1].headers["x-brutor-run-end"] == "completed"
     assert listing[-1].outcome_id == "no_applications_available"
-    assert len({c.run_id for c in listing}) == 1
+    assert len({c.root for c in listing}) == 1
 
 
 # -- requeue --------------------------------------------------------------------

@@ -76,11 +76,12 @@ Ports 3010 to 3013 are reserved by other demos. Host publishing is loopback only
 │ (AI System: Brutor Demo      │
 │  System, kind=agent)         │
 └──────────────┬───────────────┘
-               │ all calls carry the agent's JWT-SVID (workload
-               │ identity from SPIRE) + run/turn/step headers
+               │ all calls carry a DPoP-bound token and a proof per
+               │ request (its SPIRE identity, proof of possession)
+               │ + run/turn/step headers
                ▼
 ┌────────────────────────────────────────────────────────────────────┐
-│ Brutor Core Gateway  http://core:8100                              │
+│ Brutor Core Gateway  http://core:8100, mTLS https://core:8443      │
 │  /v1/proxy/llm/chat/completions      -> OpenAI gpt-5.2 / gpt-5.5   │
 │  /v1/proxy/mcp/{applications id}     -> brutor-demo-applications-mcp│
 │  /v1/proxy/mcp/{bureau id}           -> brutor-demo-credit-bureau-mcp│
@@ -145,7 +146,7 @@ argument policy: `recommendation == "decline"` or `amount_eur > 25000` returns H
 `approval_required`. The agent then adds a note ("held for underwriter, approval id
 ..."), persists the pending approval to its data volume, and ends the run with
 `X-Brutor-Outcome-Id: application_processed.held_for_underwriter`. On every later tick it polls
-`GET /v1/approvals/{id}/poll` with its JWT-SVID (the gateway answers the poll only to
+`GET /v1/approvals/{id}/poll` with its DPoP-bound token and a proof (the gateway answers the poll only to
 the agent identity that raised the hold, whichever of its tokens it presents). **Who decides.** In every edition an administrator
 with `tool_approval:manage` decides: in the Admin Console (Mission Control → Approvals),
 or through the same control-plane routes with `approve.py` / `./demo.sh approve`
@@ -155,8 +156,11 @@ gateway has no end-user sign-in. In the Enterprise Edition a member of the syste
 resource group can also decide in the User Portal (Inbox → Approvals); `setup.py
 --portal-approver` provisions that user (section 6, step 10e). When a human approves, the
 agent re-issues the identical call with
-`X-Approval-Token` in a new short run (`apply_approved_decision` step, outcome
-`application_processed.underwriter_decision_applied`). Expired approvals are re-raised
+`X-Approval-Token` as a step of the held run (`apply_approved_decision` step, outcome
+`application_processed.underwriter_decision_applied`): the approval is bound to the run
+that raised the hold, and a token presented in another run is refused. The retry echoes
+the held run's handle while it is fresh (the hold keeps it); past that it sends no run
+header and the token joins the held run (section 5.12). Expired approvals are re-raised
 (below; outcome `application_processed.underwriter_hold_renewed`). A rejected approval is
 handed off: `applications_hand_off` in its own short run (outcome
 `application_processed.sent_to_manual_review`) moves the
@@ -169,9 +173,9 @@ drops a human's approval. When a hand-off or an approved decision cannot be done
 
 **Terminal states.** `completed` with a declared outcome (section 8) on every path that
 did its job. `errored` if a node raises (the agent closes the run via
-`POST /v1/runs/{root}/end` `{"state": "errored"}` using the derived root from the
-`x-brutor-run-id` response header of its first LLM call; a run with no answered LLM call
-is left to the gateway, which sweeps it as `errored` because its last action failed).
+`POST /v1/runs/{handle}/end` `{"state": "errored"}` with the run's latest handle; a run
+that holds no handle, because not even its opening was answered, is left to the gateway,
+which sweeps it as `errored` because its last action failed).
 A 403 guardrail or policy block is also `errored`: `blocked_policy` is not
 a terminal state, and the gateway records the error cause `blocked_by_policy`. A failed
 run reports no outcome (errors are execution, not outcomes). Nothing ever ends as
@@ -186,9 +190,10 @@ any application is screened, on one more read-only listing call (`limit` 1) with
 `X-Brutor-Run-End: completed` and a declared outcome that does **not** count toward the
 operating baseline: `no_applications_available` when nothing is screenable,
 `applications_dispatched` when it found work (the work itself is counted in the
-application runs). The close has to ride on a call: MCP responses carry no derived root,
-so `/end` is not available to an MCP-only run, and an unclosed run would be swept as
-`abandoned` every tick. A listing that fails leaves the tick run with a failed last
+application runs). The close rides on that call rather than on `POST /v1/runs/{handle}/end`, and an
+unclosed run would be swept as `abandoned` every tick. The tick run names itself with
+its own id on its first call (the listing is no protected action) and echoes the handle
+from then on. A listing that fails leaves the tick run with a failed last
 action and no close; the gateway sweeps it as `errored`, and the tick backs off.
 
 The poll's outcome is declared as no work, which the success rate, the down rule, cost
@@ -282,8 +287,9 @@ an approval expires the agent notes it and drops the entry; the application stay
 `received`, so the next tick screens it again and raises a fresh approval. The queue
 therefore always holds the current decision until an underwriter acts.
 
-**Correlation.** Every call in a run carries the same `x-brutor-run-id`
-(`bds-<application_id>-<ulid>`), `X-Brutor-Turn-Id`/`X-Brutor-Turn-Seq` (one per node
+**Correlation.** Every call in a run carries the run's latest handle in
+`x-brutor-run-id` (section 5.12; the agent's own id `bds-<application_id>-<ulid>` names the
+run in its logs and results), `X-Brutor-Turn-Id`/`X-Brutor-Turn-Seq` (one per node
 that calls the gateway), `X-Brutor-Step-Id` (= node name) and `X-Brutor-Step-Name`
 (human label), and a `traceparent` generated per run. Session headers are not used
 (the agent has no conversation). Every application run also declares the records it is
@@ -306,6 +312,7 @@ Tools (bare names as the gateway exposes them):
 | `applications_set_recommendation` | **no** | `application_id`, `recommendation` (approve/refer/decline), `amount_eur`, `rationale`, `risk_band`, `affordability_class`, `fraud_verdict`, `customer_letter` | `{ok, application_id, status: "screened"}`; 409-style error if already screened |
 | `applications_add_note` | no | `application_id`, `note` | `{ok, notes_count}` |
 | `applications_hand_off` | no (idempotent) | `application_id`, `reason` | sets `needs_manual_review` (no longer pending), keeps the reason as a note; `{ok, status, handed_off_at}` |
+| `applications_update` | no | `application_id`, `changes` (`requested_amount_eur`, `term_months`, `purpose`, `monthly_income_eur`, `monthly_expenses_eur`, `existing_debt_monthly_eur` only) | `{ok, application_id, version, changed}`; raises the record's `version`; `invalid_change`, `not_found`, `not_updatable` (screened or in manual review). The administrator's tool, not granted to the screening agent |
 | `applications_stats` | yes | none | counts by status and by recommendation |
 
 Application record: `application_id` (`APP-<yyyymmdd>-<seq>`), `received_at`,
@@ -354,9 +361,11 @@ Registered with `region: eu-west-1`. Both tools are sensitive reads.
 Skill name `affordability-check`. Layout:
 
 ```
-SKILL.md                 frontmatter name/description/version/tags; links affordability.py and policy.md
-scripts/affordability.py python stdlib only; reads {"input_params": ...} from stdin; prints JSON
-references/policy.md     the affordability policy (thresholds) the script implements
+affordability-check/SKILL.md  frontmatter: the six Agent Skills fields only (name, description, license,
+                         compatibility, metadata); body links affordability.py and policy.md
+affordability-check/brutor.skill.yaml  format brutor.skill/1: version, disclosure_mode, risk_classes, gateway tags
+affordability-check/scripts/affordability.py python stdlib only; reads {"input_params": ...} from stdin; prints JSON
+affordability-check/references/policy.md     the affordability policy (thresholds) the script implements
 tests/test_affordability.py  runs the script with sample inputs
 ```
 
@@ -366,7 +375,7 @@ Output: `{monthly_installment_eur, dti_before, dti_after, disposable_after_eur,
 affordability_class: comfortable|tight|unaffordable, flags: [...], policy_version}`.
 Policy: annuity installment; DTI after ≤ 0.35 and disposable ≥ 600 → comfortable;
 DTI ≤ 0.45 and disposable ≥ 300 → tight; otherwise unaffordable. The setup script
-uploads SKILL.md, the script (sandbox mode) and the reference through the admin API and
+uploads the SKILL.md body (frontmatter split off; its fields and the sidecar settings go as API fields), the script (sandbox mode) and the reference through the admin API and
 publishes the skill. There is no git source: the skill runner only accepts code
 through the API.
 
@@ -407,7 +416,9 @@ the root gets an open `dependency` finding that the response policy can act on
 - `GET /health`
 - `GET /.well-known/agent-card.json` (A2A 1.0 card, `supportedInterfaces` JSONRPC 1.0
   at `http://brutor-demo-fraud-screener-agent:9200`, one skill with
-  `id` = `name` = `screening.fraud_sanctions`, `data_classification: ["PII"]`; its
+  `id` = `name` = `screening.fraud_sanctions`; exactly an A2A v1.0 AgentCard, so the
+  skill's `PII` classification is kept beside it, in the card's `skill_settings` set by
+  `brutor-demo-setup`; its
   `version` is the screener's release version from `identity.py`, i.e. the installed
   distribution's, so the card, `X-Brutor-Agent-Version` and the identity's
   `approved_versions` always name the same release)
@@ -441,9 +452,20 @@ Chain: it copies every inbound `x-brutor-delegation-*` header (root, parent, dep
 sig, actor, subject) onto its LLM call, unchanged, and sends **no** `x-brutor-run-id`.
 It declares a turn of its own (`X-Brutor-Turn-Id: t01-fraud_llm-…`, seq 1) but **no**
 step: steps are the caller's phases. It authenticates with its
-own JWT-SVID (the fraud screener identity's subject), so the action lands in the caller's
-run at depth 1 with `trace_continuity=verified` and the fraud system appears in
-`via_system_ids`.
+own X.509-SVID over mutual TLS to the gateway's mTLS listener (`https://core:8443`,
+`BRUTOR_CREDENTIAL=mtls`, `fraud_screener/credential.py`: the SDK's TLS context, one
+long-lived client, no `Authorization` header; the identity is bound to `mtls`), so the
+action lands in the caller's run at depth 1 at `workload_pop` with
+`trace_continuity=verified` and the fraud system appears in `via_system_ids`. The
+gateway's server certificate is verified against the bundle of `brutor.local` that the
+agent's Workload API returns (its registration entry federates with that trust domain)
+and must carry `spiffe://brutor.local/brutor-core` (`BRUTOR_GATEWAY_SPIFFE_ID`).
+`fraud_screener/mtls_probe.py` (run by `verify.py` through `docker compose exec`)
+checks the scene against the running gateway, with the model list (no model call, no run:
+the screener roots none of its own): the federated bundle, a certificate request
+(200), its JWT-SVID as Bearer on the plain listener (403 `CREDENTIAL_BINDING_REQUIRED`,
+required `mtls`, presented a bearer token), a TLS connection without a client
+certificate (refused), and the gateway's readiness (every trust bundle serves).
 
 Release: its model call also carries `X-Brutor-Agent-Name:
 brutor-demo-fraud-screener-agent`, `X-Brutor-Agent-Version: <its pyproject version>`
@@ -454,9 +476,28 @@ screening agent's. `/health` reports the same name, version and build.
 
 ### 5.5 Screening agent (`brutor-demo-screening-agent`)
 
-Python 3.12, `langgraph`, `openai` (pointed at `http://core:8100/v1/proxy/llm`),
-`httpx` for MCP and A2A (raw JSON-RPC, because the MCP servers are stateless and the
-per-call headers must vary per step), `starlette`+`uvicorn` for the health endpoint.
+Python 3.11+ (the image runs 3.12), `langgraph`, `openai` (pointed at
+`http://core:8100/v1/proxy/llm`, sharing the agent's `httpx` client), `httpx` for MCP
+and A2A (raw JSON-RPC, because the MCP servers are stateless and the per-call headers
+must vary per step), `starlette`+`uvicorn` for the health endpoint, `brutor-agent-auth`
+0.2.0 (`dpop=True`) for the credential.
+
+**Credential (DPoP).** `credential.py` builds `WorkloadAuth(source="spiffe", dpop=True,
+gateway_url=BRUTOR_GATEWAY_URL, public_url=BRUTOR_GATEWAY_PUBLIC_URL)`: the agent's
+JWT-SVID, exchanged at `POST /v1/auth/token` for a Brutor token bound to a key pair held
+in memory only, and the one `httpx.Client` of `gateway.py` is signed by the SDK's httpx
+adapter, so every request (the OpenAI SDK's included) carries `Authorization: DPoP
+<token>` and a proof for its method and URL, the URL named from the gateway's **public**
+URL (the agent reaches it at `http://core:8100`, the gateway calls itself
+`BRUTOR_GATEWAY_PUBLIC_URL`). The adapter answers a `use_dpop_nonce` challenge once by
+itself; a refusal of the credential is the agent's `no_credential` failure. The
+identity is bound to `pop`. `screening_agent/probe.py` (run by `verify.py`) checks the
+scene with the model list (`GET /v1/proxy/llm/models`: authenticated like every
+governed route, no model call, no run): one signed request (200), the identical
+request replayed (401 `invalid_dpop_proof`, `dpop_replayed`), the bound token as
+Bearer (401 `dpop_bound_token_as_bearer`), the JWT-SVID as Bearer (403
+`CREDENTIAL_BINDING_REQUIRED`, required `pop`). There is no key to try: an identity
+bound to `pop` or `mtls` takes none (below, step 9, and `copied_key.py`).
 
 Package layout:
 
@@ -476,9 +517,11 @@ tests/             rules, header builder, graph with a fake gateway
 ```
 
 Env (all read by `config.py`, provided by `.demo.env`):
-`BRUTOR_GATEWAY_URL` (default `http://core:8100`), `BRUTOR_CREDENTIAL` (default
-`workload`: a JWT-SVID from `SPIFFE_ENDPOINT_SOCKET`; `api_key`: `BRUTOR_API_KEY`,
-development stage only),
+`BRUTOR_GATEWAY_URL` (default `http://core:8100`), `BRUTOR_GATEWAY_PUBLIC_URL` (the
+gateway's public URL, the base of each proof's `htu`; empty: the gateway URL),
+`BRUTOR_CREDENTIAL` (default `dpop`: the JWT-SVID from `SPIFFE_ENDPOINT_SOCKET`
+exchanged for a DPoP-bound token; `workload`: the JWT-SVID as a bearer token;
+`api_key`: `BRUTOR_API_KEY`, development stage only),
 `BRUTOR_TENANT_ID` (default `default`), `APPLICATIONS_MCP_SERVER_ID`,
 `BUREAU_MCP_SERVER_ID`, `SKILLS_MCP_SERVER_ID`
 (default `system-agent-skill-server-default`), `FRAUD_CARD_ID`,
@@ -504,13 +547,13 @@ top_p is sent on any LLM call (gpt-5.x and Claude 4.8+ reject them).
 ```
 setup.py         idempotent REST provisioning (section 6), writes .demo.env
 approve.py       lists, approves or rejects the Demo System's held decisions as the tenant administrator, through the Control Plane (`/v1/admin/approvals`); `--all` approves every pending hold, `--wait N` waits for one (the unattended run)
-verify.py        reads back health, runs, contract, gate, obligations, evidence, Annex IV doc, each identity's declared implementation, the empty client labels and the latest observed release with its trust, and both stored outcome catalogues against the agents' outcomes.json and the dependency's expected_outcomes
-docker-compose.yml  the four containers on the external brutor-network, env_file .demo.env, a named volume for the agent's /data and the applications' /data
+verify.py        reads back health, runs, contract, gate, obligations, evidence, Annex IV doc, each identity's declared implementation, the empty client labels and the latest observed release with its trust, both stored outcome catalogues against the agents' outcomes.json and the dependency's expected_outcomes, the workload issuer with its trust bundle source and state, the bindings, and the two proof-of-possession scenes (the probes in the agents' containers, the levels of their runs, the x509 credential grouping, no call admitted below workload_pop since each binding)
+docker-compose.yml  the four containers and the demo's SPIRE (brutor-demo-spire-*: server with its bundle endpoint and the federation with brutor.local, agent, OIDC Discovery Provider, the certificate job) on the external brutor-network, env_file .demo.env, a named volume for the agent's /data and the applications' /data
 demo.sh          up | provision | start | status | logs | down | run-one | approve | resolve | generate | requeue
                  (orchestrates the order below; run-one screens one application, approve runs approve.py,
                  resolve runs one agent tick now so decisions are applied, generate adds N,
                  requeue puts handed-off applications back in the queue)
-.env.example     OPENAI_API_KEY, optional ANTHROPIC_API_KEY, CP_URL, GW_URL, TENANT_ID, BRUTOR_ENV_FILE (Brutor's own .env, from which only BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME / BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD are read), ADMIN_USER / ADMIN_PASSWORD (override, empty), BRUTOR_NETWORK, CLASSIFIER_MODEL, DRAFTER_MODEL, EU_STRICT_RESIDENCY
+.env.example     OPENAI_API_KEY, optional ANTHROPIC_API_KEY, CP_URL, GW_URL, TENANT_ID, BRUTOR_ENV_FILE (Brutor's own .env, from which only BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME / BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD are read), ADMIN_USER / ADMIN_PASSWORD (override, empty), BRUTOR_NETWORK, BRUTOR_DEMO_AUTH (`workload` or `api_key`: how setup binds the agents; each agent's own BRUTOR_CREDENTIAL is written to .demo.env), BRUTOR_PACKAGE_CA_FILE (the installation CA the demo's SPIRE Server trusts the package's bundle endpoint by), BRUTOR_GATEWAY_PUBLIC_URL (empty: read from the gateway), BRUTOR_AGENT_AUTH_WHEELS, CLASSIFIER_MODEL, DRAFTER_MODEL, EU_STRICT_RESIDENCY
 
 The administrator's password is never a literal in this repository. Brutor Agent Control seeds no
 stock password: its package generates one per download (`BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD` in its
@@ -520,9 +563,14 @@ stop at sign-in and say so.
 docs/            fria.md, risk-assessment.md, data-governance.md, evaluation-report.md, instructions-for-use.md (the documents the evidence rows point at, with sha256 stamped by setup.py)
 ```
 
-Order matters: `demo.sh up` starts the two MCP servers and the fraud agent first (the
-gateway must be able to discover their tools and the card before governance can be
-attached), then runs `setup.py`, then starts the screening agent.
+Order matters: `demo.sh up` first checks the gateway's mutual-TLS listener (a TLS 1.3
+handshake to `core:8443` that must prove `spiffe://brutor.local/brutor-core`; absent, it
+stops and names `./docker-start.sh --with-spire --with-mtls`), starts SPIRE (certificates
+signed by the installation CA, the federated bundle of `brutor.local` awaited, the
+entries registered, the fraud screener's with `-federatesWith`), starts the two MCP
+servers and the fraud agent (the gateway must be able to discover their tools and the
+card before governance can be attached), then runs `setup.py`, then starts the
+screening agent.
 
 ### 5.7 Run data scope and the referral breach
 
@@ -539,32 +587,266 @@ re-raised holds) declare their application. The scheduler's tick run declares no
 it only calls `applications_list_pending`. A key is never re-declared with a different
 value (the gateway keeps the first; the client refuses before sending).
 
-**Policy (setup.py step 12).** On the Demo System, mode `audit`, `on_unbound: deny`:
+**Policy (setup.py step 12).** On the Demo System, mode `enforce`, `on_unbound: deny`.
+An MCP tool is named by its server and its name, `<server id>/<tool>` (the server ids of
+this installation's applications and bureau servers): a rule on one server's tool never
+judges a tool of the same name on another server, and the Control Plane refuses a rule
+that names no server.
 
 | Rule tool | Argument | Key |
 |---|---|---|
-| `applications_get`, `applications_set_recommendation`, `applications_add_note`, `applications_hand_off` | `application_id` | `application` |
-| `bureau_verify_identity`, `bureau_get_report` | `applicant_id` | `applicant` |
+| `<applications>/applications_get`, `<applications>/applications_set_recommendation`, `<applications>/applications_add_note`, `<applications>/applications_hand_off` | `application_id` | `application` |
+| `<bureau>/bureau_verify_identity`, `<bureau>/bureau_get_report` | `applicant_id` | `applicant` |
 | `a2a:brutor-demo-fraud-screener` | `applicant_id` (the message's data part) | `applicant` |
 
-`applications_list_pending` and `applications_stats` are unscoped (they read many
-records). The affordability skill takes amounts only and the agent offers the models no
+`<applications>/applications_list_pending` and `<applications>/applications_stats` are
+unscoped (they read many records). The affordability skill takes amounts only and the agent offers the models no
 tools, so no `skill:` or `model:` rule is needed. The fraud message keeps its payload in
 the text part, because the gateway's A2A guardrails scan text parts only, and adds the
 data part the `a2a:` rule reads (section 5.4). The scope is in the contract closure:
-setup writes it only when it differs and keeps the mode an operator set in the console,
-so switching to `enforce` survives a re-run.
+setup writes it only when it differs. It is enforced because every tool with a rule is
+then a **protected action**, which the run identity scene needs (section 5.12): under
+`audit` nothing is protected. An operator who moves it to `audit` in the console (to see
+the breach recorded rather than refused) gets it back in `enforce` on the next setup run,
+with a warning.
 
 **The breach.** For a referred application, the `credit_report` node also reads the
 referrer's credit report (`bureau_get_report` with the referrer's `applicant_id`) as a
 "referral check" whose result feeds no decision. The referrer is not party to the
-application, so that read is `out_of_scope`. In `audit` it goes through and is recorded:
-the AI System's Data scope panel counts it under `bureau_get_report`, and it opens a
-`scope_violation` item (warning) in the Assurance Inbox. In `enforce` the gateway
-refuses it (403, critical inbox item); the agent treats the referral check as best
-effort, so the screening still completes and records its recommendation. Every other
+application, so that read is `out_of_scope`. In `enforce` (the setup default) the
+gateway refuses it (403, a critical `scope_violation` item in the Assurance Inbox); the
+agent treats the referral check as best effort, so the screening still completes and
+records its recommendation. In `audit` it would go through and be recorded: the AI
+System's Data scope panel counts it under `<bureau>/bureau_get_report`, with a warning item. Every other
 call of every run is `in_scope`, which is the point of the steady state: the binding
 holds on the tools, the skill-free path and the delegation alike.
+
+### 5.8 Runtime hooks: the agent's own tool (Enterprise Edition)
+
+A step the agent runs in its own process never crosses the gateway. The
+Enterprise Edition decides it anyway through runtime hooks (an Agent Hooks 0.1
+interceptor, the `brutor-runtime-hooks` 0.2 package, whose steps return a `HookOutcome`). The demo's step of that kind
+is the decision letter: `write_file(path, kind, body)` in
+`screening_agent/letters.py`, a local file under a root directory.
+
+- **Opt-in, Community path unchanged.** `BRUTOR_DEMO_RUNTIME_HOOKS=1` and the
+  extra `runtime-hooks` turn it on. Without the variable the record step writes
+  no letter file and the package is never imported; with the variable and
+  without the package the agent stops at start.
+- **One hook session per application run.** `process_application` opens it
+  (`agent_startup`, which opens the session's own run at the gateway, source
+  `hooks`; session id = the application run's id) and closes it
+  (`agent_shutdown`, `completed` or `error`). A refused start leaves the run
+  without a letter; the screening goes on.
+- **Each write.** `pre_tool_call` first; the file is written only on `allow`;
+  a hold (`approval_required`) is waited for with the SDK's approval resolver
+  (`RUNTIME_HOOKS_APPROVAL_WAIT_SECONDS`), which sends the same step again with
+  the approval token; `post_tool_call` reports the result. A held
+  recommendation writes no letter; a refused letter is logged and never turns
+  the recorded run into an error.
+- **What setup.py declares (step 11e)**, only when the Control Plane serves
+  `/v1/admin/runtime-hooks`: mode `enforce`, the declared host tool, a
+  `host_tool` grant for the screening agent, and two `host_tool_input`
+  argument policies (path under `/letters/`; a decline letter held). The
+  data scope lists `model:write_file` as unscoped, because the hook session's
+  run declares no records.
+- **The scene** (`./demo.sh hooks-scene`, `verify.py --runtime-hooks`) runs in
+  the agent's container with its workload identity: a letter to `/outbox/`
+  refused with no file; a decline letter held, approved as the administrator,
+  then written; the run timeline and the hook decisions read back.
+
+### 5.9 Consuming the screening: a run policy and its scenes
+
+The fraud screener's verdict is a declared outcome with a basis (the record and
+its version, when it was reached, the ruleset, when it expires). Step 11d of
+`setup.py` writes one run policy on the demo system from the data in
+`scene_policies.py`:
+
+- `recommend-on-fresh-screening`, kind `consumes`, on
+  `mcp:brutor-demo-applications/applications_set_recommendation`, of the outcome
+  `screening_completed` through the dependency edge the screening agent has on the
+  screener; the record is the application (`/application_id`, version
+  `/application_version`), the ruleset `fc-rules@2026.11.*`, at most 600 seconds
+  old; effect `deny`.
+- It is created in **audit** and converged on every run; `--enforce-consumption`
+  makes it `enforce`; without the flag a policy already in enforce stays there.
+
+The screening agent's side is the "refusals teach" path. `gateway.py` turns the
+refusal into `RunPolicyDenied`: on the MCP commit it is a tool result (HTTP 200,
+`isError: true`, text `RUN_POLICY_DENIED: ...`), elsewhere a `403` that carries
+`RUN_POLICY_DENIED` (the refusal's
+`run_requirement` member: policy, kind, missing, reason, and the
+`Brutor-Run-Requirement` header). In the `record` step a refusal that names a
+missing outcome (`kind consumes`, `missing outcome`: expired, another version, or no
+outcome) makes the run read the application again, screen it again, decide again and
+commit once more; a second refusal hands the application to manual review in the
+same run. Any other run-policy refusal is not retried. The commit carries the
+record version it read (`application_version`), and the screener is told the version
+it screens.
+
+`FRAUD_VERDICT_TTL_SECONDS` (fraud screener, default 600) sets how long a verdict
+stays good, which is what the stale scene shortens to 5.
+
+`screening_agent/scenes.py consumption` plays four scripted runs of the agent's own
+credential, each on a pending application of at most 25,000 EUR (a larger one is
+held for a person): *fresh*, *stale* (waits 6 s), *changed* (it asks `verify.py`, on
+the process's stdout and stdin, to change the application as the administrator:
+the `applications_update` tool, which raises the record's version and is not granted to
+the agent; `python -m applications_mcp.update` is the administrator's client of it), and *forged* (sets `X-Brutor-Outcome-Conformance` and
+`X-Brutor-Outcome-Basis` itself: only the gateway may attach those to a reply).
+`verify.py --consumption` (`scene_checks.py`) reads each against the Control Plane
+(`GET /v1/admin/runs/{run}/policy-decisions`), then audit, a backtest job and a
+proposal. Everything it changes outside the agent (the policy's mode, the screener's
+verdict lifetime) it restores in a `finally`.
+
+### 5.10 Required runtime hooks and the hooked delegate (Enterprise Edition)
+
+`--require-hooks` puts the demo system and the fraud screener in runtime hooks mode
+`required`. Two consequences are shown:
+
+- A call made with the screening agent's credential but without a hook session is
+  refused (`RUNTIME_HOOKS_REQUIRED`, `Brutor-Run-Context: not-admitted`), while
+  polling an approval and ending the run still answer. With `RUNTIME_HOOKS_REQUIRED=1`
+  the agent sends the hooked session's run handle (`X-Brutor-Run-Id`) on every call
+  of the run (`Gateway.run_headers`), which is what a `required` system admits.
+- A delegate reached through a delegation is admitted only on a hooked segment of
+  its caller's run. `fraud_screener/hooked.py` starts a hook session with the
+  `x-brutor-delegation-*` headers of the inbound request (`agent_startup` with the
+  delegation), then calls the model with the run handle and without the delegation
+  headers. A refused join, or a model call the gateway refuses for want of hooks
+  (`DELEGATE_NOT_HOOKED`), fails the A2A task instead of degrading to heuristics:
+  the caller's delegation is recorded as failed. `FRAUD_RUNTIME_HOOKS=0` starts the
+  screener without hooks, for the scene that shows the refusal (`./demo.sh fraud`).
+
+### 5.11 The customer's ACS manifests and the .NET agent (Enterprise Edition)
+
+Step 11f attaches the customer's two manifests to the demo system in enforce
+(`acs/lending-compliance/`, supplied as is and pinned by a test): Rego at position 0
+with scope `all` (it also judges gateway traffic, hence the acknowledgement of
+gateway impact) and Cedar at position 1 with scope `hooks`. One intervention point
+binds one policy, so the Rego and Cedar halves are two attachments. The Rego
+manifest's `pii` annotator declares an endpoint that is never called; it is bound to
+a PII guardrail config made for it (no surface, no group: it scans no traffic).
+Step 11f also makes a second guardrail config, bound to the demo system, whose PII check
+redacts and lists no surface, and names `host_output` for it through
+`PUT /v1/admin/runtime-hooks/ai-systems/{id}/guardrail-surfaces` (`{host_output: ["pii"]}`,
+the other host surfaces kept): the agent's final output is redacted, nothing else.
+
+`scenes.py acs` writes five letters through hooks, passes the agent's final output
+(a sentence with an applicant's phone number) through the `output` point, and makes one
+gateway tool call. `verify.py --acs` checks who refused what: a decline letter with no
+`reason_code`: the Cedar attachment; a promise: Rego; outside `/letters/`: Brutor's argument
+policy; a phone number: Rego on the `pii` annotation; a compliant letter: written; the final
+output: a `transform` whose redacted text is delivered; and the `ACS_POLICY_DENIED: ` refusal of
+the gateway call. Who decided is in the **receipt** the host holds
+(`extensions.brutor.receipt`: `decided_by` is `{kind: brutor}` or `{kind: acs, id}`, and each
+`acs` entry lists the annotators it ran as `{name, guardrail_config_id, config_version,
+passed, hit_count, duration_us}`), not in the verdict and not in the Control Plane's
+`GET /v1/admin/runtime-hooks/runs/{run}/decisions`, whose rows carry `point`, `decision` and
+`reason`; the scene reports the receipt and the check reads the decisions for the refusals and
+the output transform. The manifest's classifier endpoint (`classifier.lending.example`) is
+answered by a stand-in (`classifier_standin.py`, compose service `classifier-standin`, started by
+`./demo.sh acs-scene`) that counts connections; the scene requires 0, because the annotator is
+served by the guardrail and the endpoint is never called.
+
+`brutor-demo-dotnet-letters` plays the five letters from .NET with a workload identity
+of its own: SPIRE entry `dotnet-letters` (uid 10103), an agent identity whose release
+is read from the project file (step 11h), a `write_file` grant. It prints the
+same JSON as the Python scene; `verify.py --acs-dotnet` checks the Control Plane's
+decisions for its run, not the program's own account of who decided.
+
+### 5.12 Run identity
+
+The gateway decides which run a call belongs to from what the call presents, and a run
+belongs to the **principal** that started it: the agent identity, whichever credential
+proves it on a given request. Every governed answer carries a fresh, opaque **run
+handle** (`X-Brutor-Run-Id: brr_v1.<kid>.<sealed>`), valid for 24 hours, bound to the
+principal, the tenant and the AI System.
+
+**The screening agent** (`gateway.py`) keeps the latest handle of the run and sends it
+on the run's next call, so every step after the first joins with continuity `handle`.
+Runs whose first call is a protected action (every application run, its notes, hand-offs
+and re-raised holds) are opened first with `POST /v1/runs`, so even the first call
+carries a handle. The scheduler's tick run names itself on its first call with its own
+id (`bds-tick-<ulid>`, an asserted run id: the listing is unscoped, no protected action)
+and echoes the handle from then on. A call refused `428 RUN_CONTEXT_REQUIRED` in a run
+that holds no handle yet opens the run and is sent once more. The agent's own run ids
+stay in its log lines, results and approval store; the run's root (its id in the Admin
+Console) is logged once the gateway names it. Handles are never logged: the agent's
+lines never name one, and a log filter masks any handle a library writes (httpx logs the
+URL of `/v1/runs/{handle}/end`; the OpenAI SDK, at DEBUG, the request headers).
+
+**The approved retry** re-joins the held run (section 4): the approval token is bound
+to the run that raised the hold. The hold's store entry keeps the held run's latest
+handle and when it arrived; the retry echoes it while it is younger than 24 hours less
+ten minutes, else sends no run header and the token alone joins the held run (the
+gateway resolves a call with an approval token and no run to the hold's run). A
+re-raised hold is bound to its re-hold run, which the entry then names. The applied
+decision closes the held run again, so `underwriter_decision_applied` is judged on the
+whole run (the screening, the hold and the retry): its evidence requires
+`applications_set_recommendation` and sets no action or model-call ceiling.
+
+**The fraud screener** joins the caller's run through the delegation chain (section
+5.4), never through a handle. Its one model call per task carries the chain and no run
+header; the handle the gateway returns to it is not kept, and a log filter masks it.
+
+**Run continuity** (`setup.py` step 12): the Demo System is set to
+`required_for_protected` through `PUT /v1/admin/ai-systems/{id}/run-continuity`, so every
+protected action (the tools of the enforced data scope above) must carry a handle or a
+verified chain from the development stage on; a call without one is refused
+`428 RUN_CONTEXT_REQUIRED` (`Brutor-Run-Context: required`). In production the gateway's
+default would require it anyway (an `active` system with an enforced data-scope rule),
+and the promotion gate checks that no protected action of the last seven days ran
+without run identity.
+
+**The scene** (`verify.py`, the probes run in the agents' containers):
+
+| Check | What is judged |
+|---|---|
+| One run across a token refresh | `screening_agent.run_probe` opens a run (`POST /v1/runs`, 201), makes a read-only step echoing the handle, drops its credential (a fresh JWT-SVID, a new DPoP token exchange and key), makes a second step with the latest handle, and ends the run by its handle (`cancelled`: a probe run is no task). The Control Plane reads back one run with both steps by `handle` and `credential_mixed: false` |
+| A stolen handle | `fraud_screener.run_probe` gets that handle on its standard input and presents it with its own X.509-SVID: a model call and `GET /v1/runs/{handle}` are both refused `403 RUN_PRINCIPAL_MISMATCH` (the sentence starts with the code; `Brutor-Run-Context: mismatch`, reason `principal_mismatch`) |
+| A protected action without a handle | `applications_get` with no run header: `428 RUN_CONTEXT_REQUIRED`, `Brutor-Run-Context: required`, reason `protected_action` |
+
+The handle passes from one probe to the other through a pipe, never as an argument,
+and is printed nowhere: not in verify's report, not in its `--json` payloads.
+
+### 5.13 Declared tool prices
+
+`setup.py` step 9d (before the contracts are minted) sets the tenant's EUR rate (1.08 USD)
+and declares, in EUR through the Control Plane, the credit bureau's `bureau_get_report`
+(0.03) and `bureau_verify_identity` (0.01) per call and the fraud screener's A2A task
+(0.05). One screening run pays 0.0972 USD in tool prices beside about 0.02 USD of model
+tokens, inside the 0.15 USD mean and the 0.50 USD run ceiling of the envelope. The
+gateway charges each priced call as it is admitted, so a run reaching its ceiling is
+refused 429 `run_cap_reached` naming the price; `require_tool_prices` (403
+`TOOL_PRICE_REQUIRED`) is left off because the applications server, the skill and the
+system tools declare no price. `tool_prices.py` holds the declarations and the arithmetic
+(round half to even, to the micro-dollar); `verify.py` asserts the tables, `tools/list`
+`_meta["brutor/price"]`, a run's model + tool split, the ceiling (probe
+`screening_agent.price_probe`: 15 bureau calls pass, the 16th is stopped) and that Mission
+Control's breakdown equals the run ledger and the FOCUS export carries the list prices.
+
+### 5.14 The run policy: a credit report needs a KYC pass
+
+A run policy judges a step by what already happened in the same run. `setup.py` step 9e
+(after the tool prices, before the contract is minted) makes the credit bureau a trusted
+fact source (`trusted_fact_source`), declares an extractor on `bureau_verify_identity`
+(`verified`, `applicant_id` sensitive, `checked_at`, read from `structuredContent`) and
+creates the rule `credit-report-after-kyc` (`requires`, 30 minutes, correlated on the
+applicant, invalidated by a later failed verification of that applicant, effect `deny`).
+It is created in `audit`, the audit hit is shown, then it is switched to `enforce`, the
+order the product's docs recommend; an enforce rule makes `bureau_get_report` a protected
+action, so the agent (which verifies before it fetches and echoes the run handle) is
+unchanged. `run_policy_scenes.py` holds the declarations and every judgement; the
+screening agent's `run_policy_probe` runs a scene in the agent's own container and reports
+what the gateway answered (it judges nothing). `verify.py` scenes: `normal` (allowed, the
+verdict `pass` relies on the verify's event), `skip_kyc` (`no_event`), `other_applicant`
+(`condition_failed`; the run declares both applicants in its data scope so the refusal is
+the run policy's, not the data scope's) and `invalidated`. Each asserts the sentence starting
+`RUN_POLICY_DENIED: ` (an MCP tool result with `isError`), the `Brutor-Run-Requirement`
+header, `reason` and `missing`, one verdict record and the run's timeline, where the
+applicant shows as `(sensitive)`. `--run-policy-audit` puts the rule in audit mode, shows the
+skip-KYC call let through with an audit verdict and the Inbox item, and restores enforce.
 
 ## 6. Provisioning sequence (setup.py)
 
@@ -621,8 +903,9 @@ the first unrecoverable error and says which step. Control Plane at `CP_URL`
    (the approval band comes from the argument policy, not the filter). Bind the skills
    system server config `system-agent-skill-server-config-{tenant}` to the demo system.
 7. **Skill.** `POST /v1/admin/agent-skills` (name `affordability-check`,
-   `skill_md_content`), `POST /{sid}/scripts` (`affordability.py`, python, sandbox),
-   `POST /{sid}/resources` (policy.md), `POST /{sid}/validate`, `POST /{sid}/publish`,
+   `skill_md_content` = the SKILL.md body without frontmatter, plus `license`, `compatibility`, `metadata`,
+   `version`, `disclosure_mode`, `risk_classes`, `gateway_config` from the sidecar), `POST /{sid}/scripts` (`affordability.py`, python, sandbox),
+   `POST /{sid}/resources` (policy.md), `POST /{sid}/validate`, `POST /{sid}/publish` (needs `agent_skill:publish`; goes through admission),
    `POST /{sid}/groups {"group_ids": [demo system]}`.
 8. **Agent card.** `POST /v1/admin/agent-cards` with the card JSON from 5.4 (fetch the
    live card from the fraud agent's `/.well-known/agent-card.json` and submit that, so
@@ -637,9 +920,27 @@ the first unrecoverable error and says which step. Control Plane at `CP_URL`
 9. **Agent identities and keys.** `brutor-demo-screening-worker` and
    `brutor-demo-fraud-screener` (default_deny true, enforcement_mode enforce, source
    idp: subject the agent's SPIFFE ID at the demo's SPIRE, registered first as the
-   tenant's workload identity provider with the audience `brutor`; see
+   tenant's workload identity provider with the audience `brutor`, no JWKS URI, and
+   one trust bundle source, the demo SPIRE Server's bundle endpoint
+   (`POST /v1/admin/idps/{idp_id}/trust-bundle-sources {"kind": "https_web", "label",
+   "url": "https://brutor-demo-spire-server:8444"}`, the default grace), then awaited
+   until `GET /v1/admin/idps/{idp_id}/trust-bundle-status` answers `ok`; see
    `brutor-demo-setup/spire/README.md`), memberships to their systems, grants
-   (section 7), then one development-stage API key per system: `POST /{gid}/api-keys {"name": "...", "access_mode": "shared", "agent_id": aid}`.
+   (section 7), the Fraud Screener's card bound to its **serving agent identity**
+   (`PATCH /v1/admin/agent-cards/{id} {"serving_agent_id": <brutor-demo-fraud-screener's
+   id>}`, only when it differs; no card body changes, so the signature stays): the
+   gateway binds a delegation to the card to that identity's principal and holds it to
+   the depth it was called at, and under the screening agent's depth limit
+   (`max_delegation_depth` 2) refuses a card that names none (403
+   `DELEGATION_TARGET_UNBOUND`). With workload identity no API key: a key never
+   authenticates an agent bound to `pop` or `mtls` (the Control Plane answers a mint
+   409 `credential_binding_refuses_api_key`, a binding while a key is live 409 with
+   `api_key_ids`, and the gateway refuses such a key with 403
+   `CREDENTIAL_BINDING_REQUIRED`), so the keys an API-key walkthrough minted (its key
+   names, bound to the agent) are revoked
+   (`POST /resource-groups/api-keys/{id}/revoke`) before the binding. In the walkthrough
+   (`BRUTOR_DEMO_AUTH=api_key`) the binding is `any` and setup mints one key per
+   system: `POST /{gid}/api-keys {"name": "...", "access_mode": "shared", "agent_id": aid}`.
    Each identity also declares its **implementation**:
    `{"implementation_name": "<component distribution name>", "approved_versions":
    ["<project.version from that component's pyproject.toml>"], "require_release": true}`
@@ -647,9 +948,18 @@ the first unrecoverable error and says which step. Control Plane at `CP_URL`
    the screener. On create they are part of the POST; on re-runs the identity is read
    back and only the fields that differ are PATCHed (then verified), because they are
    in the contract closure: an unchanged re-run must not drift the contract.
-   The plaintext is returned once; if the key already exists (409) and `.demo.env`
+   The plaintext is returned once; if the walkthrough's key already exists (409) and `.demo.env`
    has no value for it, the script rotates it by creating a key with a dated name and
-   says so.
+   says so. Then the Demo System's own identity policy:
+   `PUT /v1/admin/resource-groups/{demo gid}/identity-policy {"policy": ...}`, the
+   inherited floor with `mode` enforce, `min_assurance` workload_pop and
+   `allow_user_keys` false (written only when it differs; cleared with
+   `{"policy": null}` for `BRUTOR_DEMO_AUTH=api_key`), so a bearer token is refused
+   from the system's first call and no key can be minted in the system. Each identity's
+   `credential_binding` is PATCHed when it differs: `pop` (the screening worker,
+   DPoP) and `mtls` (the fraud screener, X.509-SVID over mutual TLS), or `any` in the
+   walkthrough; the time a `pop` or `mtls` binding was first set goes to `.demo.env`
+   (`SCREENING_BINDING_SINCE`, `FRAUD_BINDING_SINCE`).
    **9b. Composition.** `POST /v1/admin/ai-systems/{demo gid}/dependencies`
    `{"role": "shared_service", "depends_on_system_id": <fraud gid>, "agent_card_id":
    <fraud card id>, "criticality": "critical", "contributes_to_decision": true,
@@ -716,8 +1026,12 @@ the first unrecoverable error and says which step. Control Plane at `CP_URL`
 12. **Assurance.** Liveness (demo system: continuous, window 1800, grace 600,
     expected_min_runs 1; fraud screener: on_demand — judged on whether it answers
     the calls it receives, from its segments). Response policy. Run data scope on the
-    Demo System (`PUT /ai-systems/{gid}/data-scope`, section 5.7), only when it
-    differs, keeping an operator's mode. Two continuous
+    Demo System (`PUT /ai-systems/{gid}/data-scope`, section 5.7), in `enforce`, only
+    when it differs. Run continuity `required_for_protected`
+    (`PUT /ai-systems/{gid}/run-continuity`, section 5.12), only when it differs; setup
+    reports the value the gateway enforces and its protected actions, and stops when
+    the gateway enforces less. Both are in the contract closure, so both come before
+    the contract is minted (step 14). Two continuous
     checks (compile-checked first, enabled after creation). The composition checks
     need no setup: they run in the Control Plane's check tick and land in the
     assurance inbox under category `composition`.
@@ -731,8 +1045,12 @@ the first unrecoverable error and says which step. Control Plane at `CP_URL`
 14. **Contract and gate.** For each system, **the fraud screener first**: mint
     (`POST /ai-systems/{gid}/contracts`), approve, promote;
     `POST /ai-systems/{gid}/lifecycle {"to_stage": "approved", "approved_by":
-    <owner>}` then `{"to_stage": "active", ...}`. On 409 print `detail.decision.unmet`
-    and stop. Config changes after minting drift the contract, so this step is last;
+    <owner>}` then `{"to_stage": "active", ...}`. On 409 print `detail.decision.unmet`,
+    and for `workload_identity_enforced` each unable agent's forms at the required
+    level with their reasons (`presentability.agents_unable[].form_verdicts`), and
+    stop. The Demo System (high risk) requires `workload_pop` in production; its agent
+    presents it (DPoP), and its earlier bearer calls stop counting once its identity
+    is bound to `pop`, so the gate admits it. Config changes after minting drift the contract, so this step is last;
     and because the Demo System's contract carries the screener's active contract
     (step 9b), the screener is promoted before the Demo System is minted, or the
     Demo System would be drifted the moment setup finished.
@@ -754,13 +1072,25 @@ at an EU endpoint first.
 | action_type | target | effect | constraints |
 |---|---|---|---|
 | llm_call | `*` | allow | `{"rate": {"max": 300, "window": "hour"}}` |
-| mcp_tool | `applications_list_pending`, `applications_get`, `applications_add_note`, `applications_set_recommendation`, `applications_hand_off` | allow | |
-| mcp_tool | `bureau_verify_identity`, `bureau_get_report` | allow | |
-| mcp_tool | `skills__list`, `skills__load`, `skills__run_script` | allow | |
+| mcp_tool | `<applications server id>/` + `applications_list_pending`, `applications_get`, `applications_add_note`, `applications_set_recommendation`, `applications_hand_off` | allow | |
+| mcp_tool | `<bureau server id>/` + `bureau_verify_identity`, `bureau_get_report` | allow | |
+| mcp_tool | `system-agent-skill-server-default/` + `skills__list`, `skills__load`, `skills__run_script` | allow | |
 | skill_exec | the `affordability-check` skill **id** | allow | the skill orchestrator checks this grant separately from the MCP tool grants; without it every run fails with `skill_error_403` |
 | a2a_call | the fraud card id | allow | `{"max_delegation_depth": 2}` |
 
 Identity `brutor-demo-fraud-screener`: `llm_call * allow` with rate 300/hour. Nothing else.
+
+An `mcp_tool` grant names the server whose tool it governs, `<server id>/<tool>`
+(`setup.screening_mcp_grants`): the server ids are the ones `setup.py` registered
+(`mcp-<ULID>`) and the tenant's Agent Skills server. A tool of the same name on another
+server is not granted, and the Control Plane refuses a grant that names no server.
+
+The Agent Skills server is a built-in system MCP server, and its tools are
+granted like any MCP tool: the screening agent holds `mcp_tool` grants for the
+three skill tools it uses and none for `skills__read_resource` or
+`skills__render_template`, so the gateway refuses those (`403
+agent_not_authorized`) and leaves them out of its `tools/list`. `verify.py`'s
+run-identity probe checks the refusal (`ungranted_system_tool`).
 
 Only these constraint keys are parsed by the core: `rate {max, window}`,
 `time_window`, `max_delegation_depth`, `deny_tool_risk`. Do not use `max_per_hour`.
@@ -887,21 +1217,32 @@ letter by the agent.
 
 ## 8. Gateway contracts the code depends on
 
-**Auth.** `Authorization: Bearer sk_brutor_api_...` on every call. The tenant resolves
-from the key; `X-Tenant-ID` is sent anyway. Attribution to the AI System comes from the
+**Auth.** Workload identity with proof of possession on every call: the screening agent
+`Authorization: DPoP <Brutor token>` and a `DPoP` proof (RFC 9449; the token from
+`POST /v1/auth/token`, the gateway's nonce in every proof), the fraud screener its
+X.509-SVID in the TLS handshake with `https://core:8443` and no `Authorization` header.
+In the development-stage walkthrough, `Authorization: Bearer sk_brutor_api_...`. The
+tenant resolves from the credential; `X-Tenant-ID` is sent anyway. Attribution to the AI System comes from the
 key's resource group (first action of the run). `X-Brutor-AI-System` does nothing on
 proxy routes and is not sent.
 
-**Run headers.** `x-brutor-run-id` (opaque, ≤128, identical on every call of the run,
-bound to the credential), `X-Brutor-Turn-Id` (≤64) + `X-Brutor-Turn-Seq`,
+**Run headers.** `x-brutor-run-id`: the run handle the previous answer returned (opaque,
+`brr_v1.<kid>.<sealed>`, ≤ 2048 bytes, fresh on every governed answer, bound to the
+principal; section 5.12), or the agent's own run id (≤ 128, never starting `brr_`) on the
+first call of a run that was not opened with `POST /v1/runs`; `X-Brutor-Turn-Id` (≤64) + `X-Brutor-Turn-Seq`,
 `X-Brutor-Step-Id` (≤64) + `X-Brutor-Step-Name` (≤128), `traceparent`,
 `X-Brutor-Run-Scope: application=<id>; applicant=<id>` (the first value of a
 key binds for the run, section 5.7). Last call:
 `X-Brutor-Run-End: completed|completed_degraded|errored|cancelled|exhausted|abandoned`
 (a literal, never `true`; `blocked_policy` is not a run end) and, on a completed
 run, `X-Brutor-Outcome-Id: <outcome>[.<variant>]` (below). Alternative close:
-`POST /v1/runs/{root}/end {"state", "outcome_id"}` where root is the `x-brutor-run-id`
-**response** header of an LLM call (MCP/A2A/skill routes do not return it). Without a
+`POST /v1/runs/{handle}/end {"state", "outcome_id"}` with the run's latest handle (every
+governed route returns one). `POST /v1/runs` (no body) opens a run: `201`,
+`X-Brutor-Run-Id` and `{"run", "root_task_id", "ai_system_id", "opened_by": "api",
+"expires_at"}` (unused, it lapses after 10 minutes). Run refusals: `428
+RUN_CONTEXT_REQUIRED` (`Brutor-Run-Context: required`, `run_context.reason`
+`protected_action` or `continuity_required`; told apart from a 428 approval hold by the
+code) and `403 RUN_PRINCIPAL_MISMATCH` (`Brutor-Run-Context: mismatch`). Without a
 close the run is swept after the system's idle window (300 s here): `abandoned`, or
 `errored` when its last action failed. `X-Brutor-Run-Outcome` is not a header of the
 platform and is never sent (the fake gateway in the tests asserts its absence).
@@ -922,7 +1263,7 @@ processed outcome and the baselines; every errored run counts against the rate.
 |---|---|---|---|
 | `application_processed.loan_approved` / `loan_rejected` / `loan_referred` | yes | `record`, from the final recommendation `approve` / `decline` / `refer` | requires `applications_set_recommendation` |
 | `application_processed.held_for_underwriter` | yes | `record`, the hold note after a 202 | requires `applications_add_note` |
-| `application_processed.underwriter_decision_applied` | yes | approvals: the approved decision applied with its token | ≤ 2 actions, 0 model calls |
+| `application_processed.underwriter_decision_applied` | yes | approvals: the approved decision applied with its token, as a step of the held run (which closes again) | requires `applications_set_recommendation` (the whole held run is judged: the screening, the hold and the retry) |
 | `application_processed.underwriter_hold_renewed` | yes | approvals: a lapsed hold re-raised with the identical call | ≤ 2 actions, 0 model calls, requires `applications_set_recommendation` |
 | `application_processed.underwriter_hold_closed` | yes | approvals: a note when the hand-off or the apply could not be done | 0 model calls, requires `applications_add_note` |
 | `application_processed.sent_to_manual_review` | yes | approvals (rejected, or lapsed past `RERAISE_MAX`) and the scheduler's give-up hand-off | 0 model calls, requires `applications_hand_off` |
@@ -959,10 +1300,40 @@ like an unreachable delegate (system class `delegate_deviated`, the scheduler ba
 off; the gateway records the cause `delegate_deviated`). The verdict the graph branches
 on is the checked outcome's variant, never the body's `verdict` field.
 
+**The outcome basis, the record version and `version_conflict`.** An outcome says what
+happened; the basis says what it was judged on. The applications MCP server gives every
+record a `version` (1 when generated; bumped by one by `applications_set_recommendation`,
+`applications_hand_off` and `applications_update`, never by `applications_add_note`, so an
+approval hold's note followed by the identical re-issue still applies). The screening agent
+reads the version at intake and sends `application_id` and `application_version` with the
+fraud delegation. The screener reports, on both carriers (the gateway reads the one the
+outcome id came from), `X-Brutor-Outcome-Basis` / `metadata["brutor.outcome.basis"]`:
+`record=application:<id>@<version>; as_of=<UTC second the judging started>;
+ruleset=<FRAUD_RULESET, default fc-rules@2026.11.3>; expires=<as_of + 600 s>`. Its catalogue
+declares `basis: {require: [record, as_of, ruleset], max_validity_seconds: 900}`. A payload
+without a well-formed record is still screened but its basis carries no `record`: the gateway
+records `missing`, so the deviation path is real. The screener also signs the basis with a
+demo Ed25519 key (detached JWS in `X-Brutor-Outcome-Basis-Signature` /
+`brutor.outcome.basis_signature`, bound to the outcome id); `setup.py` generates the seed into
+the git-ignored `.demo.env` (never printed) and registers the public JWK as the card's
+`outcome_signing_jwks`. The gateway returns its judgement as
+`X-Brutor-Outcome-Basis-Conformance` (`none|ok|capped|missing|invalid`); the screening agent
+accepts only `ok` and `capped`, anything else raises `DelegateDeviated`. A tampered signature
+is judged `invalid`, which makes the outcome non-conforming. The recommendation is recorded
+with `application_version`: if the application changed since intake the system of record
+answers `{ok: false, error: "version_conflict", expected_version, current_version}`, which is
+a `ToolError` (the run errors `tool_failed`; nothing is recorded). `setup.py` switches
+`delegate_basis_health` on for the fraud screener, so its served basis deviations count in
+its health; `verify.py` prints the basis line (conformance `ok`, a sealed `application`
+record in `rid1:<key version>:` form, the signature `verified`, the effective expiry, the run's
+outbound action naming `application:<id>@<n>`, no clear application id in any sealed form)
+and, with probes, shows a tampered signature judged non-conforming.
+
 **Delegation chain.** When the gateway calls the fraud agent it sends
 `x-brutor-delegation-root|parent|depth|sig` and, because the caller is an agent
 identity, `-actor|-subject`. The fraud agent forwards all of them unchanged on its own
-gateway calls and sends no `x-brutor-run-id`. Chains older than about 11 minutes are
+gateway calls and sends no `x-brutor-run-id` (a run header beside a chain is ignored;
+the handle the gateway returns to it is not kept). Chains older than about 11 minutes are
 rejected, so it calls back promptly.
 
 **LLM.** `POST {gw}/v1/proxy/llm/chat/completions`, OpenAI shape, `model` = the
@@ -974,7 +1345,7 @@ shipped catalog) are refused on chat completions with HTTP 400 and must be calle
 `GET /v1/admin/llms` and writes `CLASSIFIER_API` / `DRAFTER_API` (`chat|responses`)
 into `.demo.env`; the agent's gateway client supports both and falls back to the
 Responses path once if a chat call is refused with that message. Both paths return
-the `x-brutor-run-id` response header and honour the same run/turn/step headers.
+the run handle and honour the same run/turn/step headers.
 
 **MCP.** `POST {gw}/v1/proxy/mcp/{server_id}` (the DB id, not the name; the gateway
 appends `/mcp` itself), headers `Content-Type: application/json`, `Accept:
@@ -1024,7 +1395,9 @@ Nothing the agents declare changes a grant or an access decision.
 
 **Approvals.** `GET {gw}/v1/approvals/{id}/poll` with the agent's credential returns
 `{"status": "pending|approved|rejected|expired", "approval_token"?}`. Retry the
-identical call with `X-Approval-Token`. One-time token.
+identical call with `X-Approval-Token`, in the held run (its handle, or no run header:
+the token is bound to the run). One-time token; a token presented in another run is
+refused.
 
 ## 9. Testing strategy
 
@@ -1034,8 +1407,18 @@ identical call with `X-Approval-Token`. One-time token.
 - Skill: `tests/test_affordability.py` runs the script as a subprocess with stdin.
 - Screening agent: unit tests for `rules.py`, the header builder (run/turn/step/close
   headers, no `true` run-end, lengths), the approval store, and the graph against a
-  fake gateway that records headers per call and asserts every call in a run carries
-  the same run id and the last one carries Run-End. `tests/test_failures.py` drives
+  fake gateway that keeps runs as the gateway does (a fresh handle on every answer,
+  `POST /v1/runs`, asserted ids derived per run, an approval token joining its held
+  run, `428 RUN_CONTEXT_REQUIRED` for protected actions without a handle, `403
+  RUN_PRINCIPAL_MISMATCH` for another caller's handle) and asserts every call of a run
+  joined it by echoing the handle the previous answer returned and the last one carries
+  Run-End. `tests/test_run_handle.py`: what the client keeps as a handle, the echo on
+  every surface, the opening, the one resend after a 428, the refusals told apart, and
+  no handle in any log line over a whole screening (the redactor proven against a
+  plant); `tests/test_approvals.py`: the approved retry re-joins the held run by its
+  handle, or by the token alone once the handle has lapsed, and a token in another run
+  is refused; `tests/test_run_probe.py`: the run-identity probe's judging and that it
+  prints a handle only for verify.py. `tests/test_failures.py` drives
   every failure kind through the real gateway client (including error strings recorded from a
   live gateway) and fails when a kind has no case or no row in the table;
   `tests/test_scheduler.py`: system failures never skip and back off on the documented
@@ -1053,8 +1436,9 @@ identical call with `X-Approval-Token`. One-time token.
   `delegate_deviated`. `tests/test_headers.py`: `X-Brutor-Outcome-Id` grammar and
   catalogue membership refused client-side, only beside a completed close, the `/end`
   body `{"state", "outcome_id"}`, and `X-Brutor-Run-Outcome` never sent.
-- Fraud agent: card served, both `message:send` spellings, chain headers echoed,
-  sanctions hit → `hit`; every completed task carries `screening_completed.<verdict>`
+- Fraud agent: card served, both `message:send` spellings, chain headers echoed, no run
+  header ever sent and the handle it is given never logged (`tests/test_run_identity.py`,
+  with the stolen-handle probe's judging), sanctions hit → `hit`; every completed task carries `screening_completed.<verdict>`
   on the response header and in the Task metadata, for each verdict.
 - Agent release (both agents, `tests/test_identity.py`): the header names and the MCP
   `_meta` key are pinned; every call type carries name and version (the screening
@@ -1089,7 +1473,17 @@ identical call with `X-Approval-Token`. One-time token.
   `application_processed.underwriter_decision_applied`), `verify.py`
   expects ≥1 run with `chain_integrity` intact/client_asserted, `step_count` 8,
   `a2a_call_count` 1, `skill_call_count` 1, `llm_call_count` ≥ 2 (3 with the fraud
-  screener's), health readable, lifecycle `active`, evidence records for the run.
+  screener's), health readable, both AI Systems `active`, the trust bundle `ok`, both
+  proof-of-possession probes met (`screening_agent/probe.py`,
+  `fraud_screener/mtls_probe.py`, through `docker compose exec`), the fraud screener's
+  `x509:<SPIFFE ID>` credential at `workload_pop`, no call of either agent admitted
+  below `workload_pop` since its binding, the run continuity `required_for_protected`
+  with its protected actions, the Fraud Screener's card naming its serving identity, the
+  full run's delegation at depth 1 (the screener's action entered by the A2A call on a
+  verified chain, deepest delegation 1), the run-identity scene met (section 5.12: one run across a
+  token refresh, a stolen handle refused, a protected action without a handle refused),
+  evidence records for the run. Brutor Agent
+  Control must run with `./docker-start.sh --with-spire --with-mtls`.
 
 ## 10. Operational notes
 
@@ -1168,5 +1562,5 @@ start flowing only with images built from this source.
 - It does not claim conformity with the EU AI Act. It shows the evidence, oversight
   and documentation mechanisms a real deployment would rely on, on synthetic data.
 - Evidence sealing only happens when Brutor Agent Control was started with
-  `BRUTOR_EVIDENCE_SIGNING_KEY` set (the downloaded package has it; `./start.sh`
-  generates it for a clone). `setup.py` warns when it is absent.
+  `BRUTOR_EVIDENCE_SIGNING_KEY` set (the downloaded package has it;
+  `./docker-start.sh` generates it for a clone). `setup.py` warns when it is absent.

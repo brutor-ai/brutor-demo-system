@@ -81,3 +81,39 @@ def test_the_readme_states_the_run_expectations_verify_checks():
     assert f"{words[verify.EXPECT_ACTIONS]} actions" in section
     assert "three model calls" in section
     assert not re.search(r"eight steps|two model calls", section)
+
+
+SCREENING_TOOLS = ["applications_get", "bureau_verify_identity", "bureau_get_report", "skills__run_script"]
+
+
+def _trajectory(*step_ids, tools=SCREENING_TOOLS):
+    return {"steps": [{"step_id": s} for s in step_ids], "turns": [{"turn_id": "t1", "tools": list(tools)}]}
+
+
+def test_a_full_run_is_a_screening_by_its_three_steps_not_a_probe_with_three():
+    """The probes' runs declare steps of their own (the run-policy scene `invalidated`
+    makes three); only a run whose steps are the screening's gather, assess and decide
+    is judged as the full run."""
+    from test_release_identity import FakeCP
+    probe = dict(ROW, id="run-probe")
+    cp = FakeCP({
+        ("GET", "/v1/admin/runs/run-probe/trajectory"): _trajectory("run_policy_invalidated_1", "run_policy_invalidated_2",
+                                                                     "run_policy_invalidated_3"),
+        ("GET", "/v1/admin/runs/run-1/trajectory"): _trajectory("gather", "assess", "decide"),
+    })
+    assert [r["id"] for r in verify.full_screening_runs(cp, [probe, ROW, dict(ROW, id="run-2", step_count=1)])] == ["run-1"]
+    assert list(verify.full_screening_runs(FakeCP({}), [ROW])) == []  # a trajectory not readable is not judged full
+
+
+def test_a_consumption_scene_run_with_the_screenings_steps_is_not_a_full_run():
+    """The consumption scenes reuse the screening's nodes (gather, assess, decide) but call
+    only some of them: no credit report, no affordability skill. A full screening run is
+    one whose gather step made every screening call."""
+    from test_release_identity import FakeCP
+    scene = dict(ROW, id="run-scene")
+    cp = FakeCP({
+        ("GET", "/v1/admin/runs/run-scene/trajectory"): _trajectory("gather", "assess", "decide",
+                                                                     tools=["applications_get"]),
+        ("GET", "/v1/admin/runs/run-1/trajectory"): _trajectory("gather", "assess", "decide"),
+    })
+    assert [r["id"] for r in verify.full_screening_runs(cp, [scene, ROW])] == ["run-1"]

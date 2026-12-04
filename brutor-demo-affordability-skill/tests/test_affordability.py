@@ -8,7 +8,7 @@ import sys
 import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = os.path.join(HERE, "..", "scripts", "affordability.py")
+SCRIPT = os.path.join(HERE, "..", "affordability-check", "scripts", "affordability.py")
 
 
 def run(params, env_input=None):

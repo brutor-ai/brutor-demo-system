@@ -1,7 +1,6 @@
 """The two LLM routes: chat and responses, same headers, and the 400 fallback."""
 
 import pytest
-
 from screening_agent.approvals import PendingApprovals
 from screening_agent.config import Settings
 from screening_agent.gateway import GatewayError
@@ -36,15 +35,20 @@ def test_responses_path_headers_and_json(settings, fake):
         chat = gw.llm("gpt-5.2", MSGS, api="chat", step_id="assess", step_name="Assess", turn=("t1", 1), node="classify")
         resp = gw.llm("gpt-5.2", MSGS, api="responses", step_id="assess", step_name="Assess", turn=("t1", 1), node="classify")
         assert chat == resp == {"risk_band": "low", "key_factors": ["stable income", "moderate DTI"]}
-        assert ctx.derived_root == "root-derived-0001"
+        # both routes return the run handle; the client keeps the latest
+        assert ctx.handle == fake.issued[fake.calls_of("llm")[0].root][-1]
         closing = gw.llm("gpt-5.2", MSGS, api="responses", step_id="decide", step_name="Decide", turn=("t2", 2), node="decide", run_end="completed", outcome_id="application_processed.loan_approved")
         assert closing["risk_band"] == "low"
         assert ctx.closed
     calls = fake.calls_of("llm")
     assert [c.llm_api for c in calls] == ["chat", "responses", "responses"]
-    # same node -> identical run/turn/step headers on both routes
-    assert _header_subset(calls[0]) == _header_subset(calls[1])
-    assert calls[1].headers["x-brutor-run-id"] == "bds-APP-1-X"
+    # same node -> identical turn/step headers on both routes; the run is named
+    # by its id on the first call, then by the handle the chat route returned
+    ignore_run = lambda c: {k: v for k, v in _header_subset(c).items() if k != "x-brutor-run-id"}
+    assert ignore_run(calls[0]) == ignore_run(calls[1])
+    assert calls[0].headers["x-brutor-run-id"] == "bds-APP-1-X"
+    assert calls[1].headers["x-brutor-run-id"] == fake.issued[calls[0].root][0]
+    assert {c.root for c in calls} == {calls[0].root}
     assert calls[1].headers["x-brutor-step-id"] == "assess" and calls[1].headers["x-brutor-turn-id"] == "t1"
     assert calls[1].headers["traceparent"] != calls[0].headers["traceparent"]
     # close headers on the responses route
@@ -90,10 +94,13 @@ def test_chat_400_falls_back_to_responses_once_per_process(settings, fake, tmp_p
     assert first.state == "completed"
     llm = [(c.body["model"], c.llm_api, c.headers["x-brutor-run-id"]) for c in fake.calls_of("llm")]
     assert [(m, a) for m, a, _ in llm] == [("gpt-5.2", "chat"), ("gpt-5.5", "chat"), ("gpt-5.5", "responses")]
-    assert len({r for _, _, r in llm}) == 1
-    # the retry carried the identical step/turn headers
+    assert len({c.root for c in fake.calls_of("llm")}) == 1
+    # the retry carried the identical step/turn headers, and the handle the
+    # refused chat call returned (each attempt echoes the latest)
     failed, retried = fake.calls_of("llm")[1], fake.calls_of("llm")[2]
-    assert _header_subset(failed) == _header_subset(retried)
+    without_run = lambda c: {k: v for k, v in _header_subset(c).items() if k != "x-brutor-run-id"}
+    assert without_run(failed) == without_run(retried)
+    assert retried.run_id == fake.issued[failed.root][fake.issued[failed.root].index(failed.run_id) + 1]
     assert gw.responses_only == {"gpt-5.5"}
     assert fake.recorded[0]["args"]["recommendation"] == "approve"
 
@@ -108,7 +115,6 @@ def test_chat_400_falls_back_to_responses_once_per_process(settings, fake, tmp_p
 
 def test_other_400_is_not_retried(settings, fake):
     import httpx
-
     from screening_agent.gateway import Gateway
 
     def handler(request):
