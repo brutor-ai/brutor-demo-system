@@ -156,7 +156,8 @@ def test_a_fresh_enterprise_stack_gets_the_mode_the_tool_the_grant_and_both_poli
     writes = cp.writes()
     assert writes[0] == ("PUT", SETTINGS, {
         "mode": "enforce",
-        "declared_host_tools": [{"name": "write_file", "read_only": False, "destructive": False, "open_world": False}],
+        "declared_host_tools": [{"name": "write_file", "read_only": False, "destructive": False, "open_world": False,
+                                "trusted_fact_source": False}],
         "evaluations_per_minute": None, "hold_principal_on_critical": True})
     assert writes[1] == ("POST", GRANTS, {"action_type": "host_tool", "target": "write_file", "effect": "allow"})
     posted = [body for method, path, body in writes[2:]]
@@ -164,6 +165,14 @@ def test_a_fresh_enterprise_stack_gets_the_mode_the_tool_the_grant_and_both_poli
     assert [b["name"] for b in posted] == [setup.LETTERS_PATH_POLICY_NAME, setup.DECLINE_LETTER_POLICY_NAME]
     assert all(b["group_ids"] == [GID] and b["surface"] == "host_tool_input" and b["target"] == "write_file"
                for b in posted)
+
+
+def test_the_declared_tools_are_what_the_control_plane_returns():
+    """The Control Plane returns every member of a declared host tool, with its
+    default; setup declares each, so a re-run reads back equal and writes nothing."""
+    returned = {"name": "write_file", "read_only": False, "destructive": False, "open_world": False,
+                "trusted_fact_source": False}
+    assert setup.DECLARED_HOST_TOOLS == [returned]
 
 
 def test_an_unchanged_stack_is_not_written_again():

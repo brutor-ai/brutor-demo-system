@@ -415,9 +415,14 @@ RUNTIME_HOOKS_PREFIX = "/v1/admin/runtime-hooks"
 HOST_TOOL = "write_file"
 HOST_TOOL_ACTION = "host_tool"
 #: What the gateway knows of the tool before it sees a call: it writes, it
-#: replaces nothing it was not asked to, it stays on the agent's own disk.
+#: replaces nothing it was not asked to, it stays on the agent's own disk, and
+#: what the host reports as its result is no trusted fact source. Every member
+#: the Control Plane returns is named, so a read-back compares equal: a member
+#: setup left out would come back with its default and the stored tools would
+#: never match (a write on every run, a ✗ in verify.py).
 DECLARED_HOST_TOOLS: List[Dict[str, Any]] = [
-    {"name": HOST_TOOL, "read_only": False, "destructive": False, "open_world": False},
+    {"name": HOST_TOOL, "read_only": False, "destructive": False, "open_world": False,
+     "trusted_fact_source": False},
 ]
 #: The mode setup.py gives the demo system: the gateway's decisions apply.
 #: `observe` (what enforce would decide, nothing blocked) is an operator's
