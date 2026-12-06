@@ -722,8 +722,15 @@ verdict lifetime) it restores in a `finally`.
 
 Step 11f attaches the customer's two manifests to the demo system in enforce
 (`acs/lending-compliance/`, supplied as is and pinned by a test): Rego at position 0
-with scope `all` (it also judges gateway traffic, hence the acknowledgement of
-gateway impact) and Cedar at position 1 with scope `hooks`. One intervention point
+with scope `all` (it also judges gateway traffic) and Cedar at position 1 with scope
+`hooks`. On gateway traffic a tool is named by its canonical action, keyed by ids
+(`mcp:<server id>/<tool>`, `skill:<skill id>`, `a2a:<agent card id>`,
+`system:<tool>`): the Rego catalog names the demo's servers, skill and card in braces
+and `scene_policies.installed_manifest` writes this installation's ids in their place
+(`setup.acs_catalog_ids`). The catalog lists every tool of the AI System, so setup
+acknowledges no gateway impact: a missing tool is a `409` at attach time naming it,
+never an `ACS_POLICY_DENIED` on the agents' calls. The Rego rules read catalog
+attributes (`letter_field`, `requires_fraud_clearance`), never a tool name. One intervention point
 binds one policy, so the Rego and Cedar halves are two attachments. The Rego
 manifest's `pii` annotator declares an endpoint that is never called; it is bound to
 a PII guardrail config made for it (no surface, no group: it scans no traffic).

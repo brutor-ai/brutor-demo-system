@@ -5,6 +5,7 @@ screening (step 11d), the customer's ACS manifests (11f), the required hooks mod
 import copy
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ from test_runtime_hooks import FakeCP
 
 GID, FID, EDGE = "rg-demo", "rg-fraud", "dep-1"
 #: sha256 over the relative paths and bytes of acs/lending-compliance/ (the customer manifests as supplied)
-PINNED = "e3ef901bd417f2e456bead013583b9cfeead7260337e4af081ba57c2d319ada7"
+PINNED = "93478af064ac309c8e19aedfa4d7dabc27e1e2635888144e19a8ce0d2292b9e7"
 POLICIES = f"/v1/admin/ai-systems/{GID}/run-policies"
 ATTACH = f"{setup.RUNTIME_HOOKS_PREFIX}/ai-systems/{GID}/acs-attachments"
 
@@ -23,7 +24,7 @@ ATTACH = f"{setup.RUNTIME_HOOKS_PREFIX}/ai-systems/{GID}/acs-attachments"
 def provisioner(cp, **attrs):
     prov = setup.Provisioner.__new__(setup.Provisioner)
     prov.cp = prov.raw = cp
-    prov.ids = {"demo_group_id": GID, "fraud_group_id": FID}
+    prov.ids = {"demo_group_id": GID, "fraud_group_id": FID, **INSTALLED}
     prov.env = {}
     for key, value in attrs.items():
         setattr(prov, key, value)
@@ -123,16 +124,80 @@ def test_no_dependency_edge_is_a_clear_error():
 # --------------------------------------------------------------------------- #
 # The customer's ACS manifests
 # --------------------------------------------------------------------------- #
-def test_the_two_attachments_are_the_manifests_byte_for_byte():
-    rego, cedar = sp.acs_attachment_bodies("gc-1")
+#: What setup.Provisioner.ids holds for the catalog once the servers, the skill and the card exist.
+INSTALLED = {"applications_mcp_server_id": "mcp-APPS", "bureau_mcp_server_id": "mcp-BUREAU",
+             "skill_id": "skill-AFF", "fraud_card_id": "agentcard-FRAUD"}
+CATALOG_IDS = setup.acs_catalog_ids(INSTALLED)
+
+
+def catalog(manifest_yaml):
+    """The keys of the manifest's `tools` map (the file is plain block YAML)."""
+    section = manifest_yaml.split("\ntools:\n", 1)[1]
+    keys = set()
+    for line in section.splitlines():
+        if line and not line.startswith(" ") and not line.startswith("#"):
+            break
+        m = re.match(r'^  (?:"([^"]+)"|([A-Za-z_][\w-]*)):\s*$', line)
+        if m:
+            keys.add(m.group(1) or m.group(2))
+    return keys
+
+
+def test_the_two_attachments_are_the_manifests_with_this_installation_s_ids():
+    rego, cedar = sp.acs_attachment_bodies("gc-1", CATALOG_IDS)
     assert (rego["name"], rego["position"], rego["scope"]) == ("lending-compliance", 0, "all")
     assert (cedar["name"], cedar["position"], cedar["scope"]) == ("lending-compliance-cedar", 1, "hooks")
-    assert rego["manifest_yaml"] == (Path(sp.ACS_DIR) / "manifest.yaml").read_text()
+    text = (Path(sp.ACS_DIR) / "manifest.yaml").read_text()
+    assert rego["manifest_yaml"] == sp.installed_manifest(text, CATALOG_IDS) != text
+    assert cedar["manifest_yaml"] == (Path(sp.ACS_DIR) / "manifest-cedar.yaml").read_text()
     assert rego["rego_bundles"]["letters_rego"]["modules"]["letters.rego"] == \
         (Path(sp.ACS_DIR) / "policy" / "letters.rego").read_text()
     assert rego["annotator_bindings"] == {"pii": {"guardrail_config_id": "gc-1", "detectors": ["pii"],
                                                   "input": "target"}}
     assert "rego_bundles" not in cedar and cedar["mode"] == "enforce"
+
+
+def test_no_attachment_acknowledges_a_gateway_impact():
+    """A catalog that misses a tool of the AI System must be refused at attach time,
+    not acknowledged into refusing the agents' calls (ACS_POLICY_DENIED)."""
+    assert not any("acknowledge_gateway_impact" in b for b in sp.acs_attachment_bodies("gc-1", CATALOG_IDS))
+
+
+def test_the_catalog_names_gateway_tools_by_canonical_action():
+    """On gateway traffic a call is named mcp:<server id>/<tool>, skill:<skill id>,
+    a2a:<agent card id> or system:<tool>: never by a server, skill or card name."""
+    tools = catalog(sp.acs_attachment_bodies("gc-1", CATALOG_IDS)[0]["manifest_yaml"])
+    apps, bureau = INSTALLED["applications_mcp_server_id"], INSTALLED["bureau_mcp_server_id"]
+    assert f"mcp:{apps}/{sp.ACS_GATEWAY_TOOL}" in tools
+    assert {f"mcp:{bureau}/bureau_verify_identity", f"mcp:{bureau}/bureau_get_report"} <= tools
+    assert f"skill:{INSTALLED['skill_id']}" in tools and f"a2a:{INSTALLED['fraud_card_id']}" in tools
+    # the skills system server's tools the screening agent reaches
+    assert {f"system:{t}" for t in setup.SCREENING_MCP_TOOLS["skills_mcp_server_id"]} <= tools
+    for name in (setup.APPLICATIONS_MCP_NAME, setup.BUREAU_MCP_NAME, setup.SKILL_NAME, setup.FRAUD_CARD_NAME):
+        assert not any(name in t for t in tools), name
+
+
+def test_every_tool_the_screening_agent_is_granted_is_in_the_catalog():
+    tools = catalog(sp.acs_attachment_bodies("gc-1", CATALOG_IDS)[0]["manifest_yaml"])
+    for key, names in setup.SCREENING_MCP_TOOLS.items():
+        for tool in names:
+            want = f"system:{tool}" if key == "skills_mcp_server_id" else f"mcp:{INSTALLED[key]}/{tool}"
+            assert want in tools, want
+
+
+def test_a_name_setup_has_no_id_for_is_an_error_before_any_write():
+    with pytest.raises(ValueError, match="brutor-demo-applications"):
+        sp.installed_manifest('"mcp:{brutor-demo-applications}/x": {}', {})
+    assert sp.installed_manifest('"skill:{a}": {} # ({<name>})', {"a": "skill-1"}) == '"skill:skill-1": {} # ({<name>})'
+
+
+def test_the_recommendation_rule_reads_the_catalog_never_a_tool_name():
+    rego = (Path(sp.ACS_DIR) / "policy" / "letters.rego").read_text()
+    assert "input.tool.requires_fraud_clearance == true" in rego
+    assert "input.tool.name" not in rego
+    manifest = (Path(sp.ACS_DIR) / "manifest.yaml").read_text()
+    entry = manifest.split(f'/{sp.ACS_GATEWAY_TOOL}":', 1)[1].split('\n  "', 1)[0]
+    assert "requires_fraud_clearance: true" in entry and "letter_field: customer_letter" in entry
 
 
 def test_the_cedar_manifest_carries_its_policy_file_verbatim():
@@ -145,8 +210,9 @@ def test_the_cedar_manifest_carries_its_policy_file_verbatim():
 
 def test_the_gateway_tools_the_manifest_judges_are_the_demos():
     manifest = (Path(sp.ACS_DIR) / "manifest.yaml").read_text()
-    assert f"mcp:{setup.APPLICATIONS_MCP_NAME}/{sp.ACS_GATEWAY_TOOL}" in manifest
-    assert f"a2a:{setup.FRAUD_CARD_NAME}" in manifest
+    assert f"mcp:{{{setup.APPLICATIONS_MCP_NAME}}}/{sp.ACS_GATEWAY_TOOL}" in manifest
+    assert f"a2a:{{{setup.FRAUD_CARD_NAME}}}" in manifest
+    assert f"skill:{{{setup.SKILL_NAME}}}" in manifest
     assert sp.PII_ANNOTATOR + ":" in manifest
 
 
@@ -213,6 +279,34 @@ def test_a_refused_manifest_names_what_was_refused():
                  ("POST", ATTACH): (422, {"detail": {"code": "acs_manifest_refused", "findings": [{"code": "x"}]}})})
     with pytest.raises(setup.StepError, match="acs_manifest_refused"):
         provisioner(cp).customer_acs_setup()
+
+
+def test_a_catalog_that_misses_a_gateway_tool_stops_setup_naming_the_tools():
+    impact = {"applies": True, "refused_tools": ["mcp:mcp-APPS/applications_new_tool"], "refused_count": 1,
+              "held_streams": False, "points_not_evaluated": []}
+    cp = FakeCP({("GET", "/v1/admin/guardrails/configs"): {"configs": [{"id": "g", "name": sp.PII_GUARDRAIL_NAME},
+                                                                       {"id": "g2", "name": sp.OUTPUT_GUARDRAIL_NAME}]},
+                 ("GET", f"{setup.RUNTIME_HOOKS_PREFIX}/ai-systems/{GID}"): {"guardrail_surfaces": {}},
+                 ("PUT", SURFACES): (200, {}),
+                 ("GET", ATTACH): {"attachments": [{"id": "a1", "name": "lending-compliance"}]},
+                 ("PUT", f"{ATTACH}/a1"): (409, {"detail": {"code": "acs_gateway_impact_unacknowledged",
+                                                           "message": "This attachment would refuse 1 tool call",
+                                                           "gateway_impact": impact}})})
+    with pytest.raises(setup.StepError, match="does not list 1 tool.*applications_new_tool"):
+        provisioner(cp).customer_acs_setup()
+
+
+def test_setup_without_an_id_for_a_catalog_name_stops_before_attaching():
+    cp = FakeCP({("GET", "/v1/admin/guardrails/configs"): {"configs": [{"id": "g", "name": sp.PII_GUARDRAIL_NAME},
+                                                                       {"id": "g2", "name": sp.OUTPUT_GUARDRAIL_NAME}]},
+                 ("GET", f"{setup.RUNTIME_HOOKS_PREFIX}/ai-systems/{GID}"): {"guardrail_surfaces": {}},
+                 ("PUT", SURFACES): (200, {}),
+                 ("GET", ATTACH): {"attachments": []}})
+    prov = provisioner(cp)
+    del prov.ids["skill_id"]
+    with pytest.raises(setup.StepError, match="needs skill_id"):
+        prov.customer_acs_setup()
+    assert not [c for c in cp.writes() if c[0] == "POST" and c[1] == ATTACH]
 
 
 # --------------------------------------------------------------------------- #

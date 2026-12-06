@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import copy
 import os
-from typing import Any, Dict, Iterable, List, Optional
+import re
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ACS_DIR = os.path.join(HERE, "acs", "lending-compliance")
@@ -88,21 +89,44 @@ def _read(*parts: str) -> str:
         return fh.read()
 
 
-def acs_attachment_bodies(pii_guardrail_id: Optional[str]) -> List[Dict[str, Any]]:
+#: A name in braces in a catalog key (`"mcp:{brutor-demo-applications}/applications_get"`): the
+#: server, skill or agent card of that name, whose id only an installation has.
+INSTALLED_ID = re.compile(r"\{([A-Za-z0-9][A-Za-z0-9_.-]*)\}")
+
+
+def installed_manifest(text: str, ids: Mapping[str, str]) -> str:
+    """The manifest with each `{name}` of its catalog replaced by the id this
+    installation gave that server, skill or agent card: on gateway traffic a tool is
+    named by its canonical action (`mcp:<server id>/<tool>`, `skill:<skill id>`,
+    `a2a:<agent card id>`), and a tool the catalog does not name is refused. A name
+    setup does not know is an error here, not a refusal at the first call."""
+    unknown = sorted({m.group(1) for m in INSTALLED_ID.finditer(text)} - set(ids))
+    if unknown:
+        raise ValueError(f"the ACS manifest names {', '.join(unknown)}, which setup has no id for")
+    return INSTALLED_ID.sub(lambda m: ids[m.group(1)], text)
+
+
+def acs_attachment_bodies(pii_guardrail_id: Optional[str], ids: Mapping[str, str]) -> List[Dict[str, Any]]:
     """The POST bodies of the two attachments, in position order. `pii_guardrail_id`
-    is the id of the PII guardrail config the `pii` annotator is bound to."""
+    is the id of the PII guardrail config the `pii` annotator is bound to; `ids` maps
+    the names in braces of the manifests' catalogs to this installation's ids
+    (`installed_manifest`).
+
+    No body acknowledges a gateway impact: the Rego half (scope all) lists every tool
+    of the AI System, so the Control Plane finds nothing it would refuse, and a catalog
+    that misses one is refused at attach time (409 `acs_gateway_impact_unacknowledged`)
+    instead of refusing the agents' calls."""
     rego = {"letters_rego": {"modules": {"letters.rego": _read("policy", "letters.rego")}, "data": []}}
     bindings = {PII_ANNOTATOR: {"guardrail_config_id": pii_guardrail_id, "detectors": ["pii"], "input": "target"}}
     bodies: List[Dict[str, Any]] = []
     for name, filename, scope, position in ACS_ATTACHMENTS:
         body: Dict[str, Any] = {
-            "name": name, "manifest_yaml": _read(filename), "mode": "enforce", "scope": scope,
-            "enabled": True, "position": position,
+            "name": name, "manifest_yaml": installed_manifest(_read(filename), ids), "mode": "enforce",
+            "scope": scope, "enabled": True, "position": position,
         }
         if name == "lending-compliance":
             body["rego_bundles"] = copy.deepcopy(rego)
             body["annotator_bindings"] = bindings
-            body["acknowledge_gateway_impact"] = True   # scope all: it judges gateway traffic too
         bodies.append(body)
     return bodies
 

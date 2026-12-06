@@ -565,6 +565,30 @@ SCREENING_MCP_TOOLS: Dict[str, Tuple[str, ...]] = {
 }
 
 
+def acs_catalog_ids(ids: Dict[str, str]) -> Dict[str, str]:
+    """The ids the customer's ACS catalog names in braces: the gateway names a tool
+    call by the id of its server, skill or agent card (its canonical action)."""
+    return {
+        APPLICATIONS_MCP_NAME: ids["applications_mcp_server_id"],
+        BUREAU_MCP_NAME: ids["bureau_mcp_server_id"],
+        SKILL_NAME: ids["skill_id"],
+        FRAUD_CARD_NAME: ids["fraud_card_id"],
+    }
+
+
+def acs_refusal(name: str, resp: Any) -> str:
+    """Why the Control Plane refused an attachment. A 409 `acs_gateway_impact_unacknowledged`
+    names the AI System's tools the catalog does not list: on gateway traffic each of them
+    would be refused (`ACS_POLICY_DENIED`), so setup stops here instead."""
+    detail = resp.get("detail") if isinstance(resp, dict) else None
+    impact = detail.get("gateway_impact") if isinstance(detail, dict) else None
+    if isinstance(impact, dict) and impact.get("refused_tools"):
+        tools = ", ".join(str(t) for t in impact["refused_tools"])
+        return (f"{name} refused: its tool catalog does not list {impact.get('refused_count')} tool(s) of the "
+                f"AI System, which the gateway would refuse: {tools}")
+    return f"{name} refused: {_short(resp, 500)}"
+
+
 def mcp_target(server_id: str, tool: str) -> str:
     """The target of an `mcp_tool` grant or an `mcp_input` policy on `tool` of
     the server `server_id`."""
@@ -2842,17 +2866,23 @@ class Provisioner:
         base = f"{RUNTIME_HOOKS_PREFIX}/ai-systems/{gid}/acs-attachments"
         _, resp = self.cp.get(base)
         stored_rows = listing(resp, "attachments")
-        for body in scene_policies.acs_attachment_bodies(config_id):
+        try:
+            bodies = scene_policies.acs_attachment_bodies(config_id, acs_catalog_ids(self.ids))
+        except KeyError as exc:
+            raise StepError("acs.attachments", f"the ACS catalog needs {exc.args[0]}, which setup has not made") from exc
+        except ValueError as exc:
+            raise StepError("acs.attachments", str(exc)) from exc
+        for body in bodies:
             stored = find(stored_rows, name=body["name"])
             if stored is None:
                 status, resp = self.cp.post(base, body, tolerate=(409, 422))
-                if status == 422:
-                    raise StepError("acs.attachments", f"{body['name']} refused: {_short(resp, 500)}")
+                if status in (409, 422):
+                    raise StepError("acs.attachments", acs_refusal(body["name"], resp))
                 ok("acs.attachment", f"{body['name']} created (position {body['position']}, scope {body['scope']})")
             else:
-                status, resp = self.cp.put(f"{base}/{stored['id']}", body, tolerate=(422,))
-                if status == 422:
-                    raise StepError("acs.attachments", f"{body['name']} refused: {_short(resp, 500)}")
+                status, resp = self.cp.put(f"{base}/{stored['id']}", body, tolerate=(409, 422))
+                if status in (409, 422):
+                    raise StepError("acs.attachments", acs_refusal(body["name"], resp))
                 ok("acs.attachment", f"{body['name']} ({stored['id']}) converged")
 
     def dotnet_agent_setup(self) -> None:

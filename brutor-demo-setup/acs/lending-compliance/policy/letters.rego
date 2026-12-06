@@ -4,7 +4,10 @@
 # argument that holds it (`letter_field`). Rules in priority order:
 #   1. a letter must not promise an outcome;
 #   2. a letter must not contain personal data (Brutor's PII guardrail, through the `pii` annotator);
-#   3. a screening recommendation may approve only with a clear fraud verdict.
+#   3. a screening recommendation (the tool the catalog marks `requires_fraud_clearance`) may
+#      approve only with a clear fraud verdict.
+# The rules read what the catalog says about a tool, never its name: on gateway traffic a tool is
+# named by its canonical action, whose ids differ from one installation to the next.
 package lending.letters
 
 import rego.v1
@@ -31,7 +34,7 @@ decision := {
 	"reason": "approve_without_fraud_clearance",
 	"message": "An approval needs a clear fraud verdict",
 } if {
-	input.tool.name == "mcp:brutor-demo-applications/applications_set_recommendation"
+	input.tool.requires_fraud_clearance == true
 	input.policy_target.value.recommendation == "approve"
 	input.policy_target.value.fraud_verdict != "clear"
 }

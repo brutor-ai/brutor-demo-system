@@ -803,6 +803,18 @@ Brutor's own policies:
 | `lending-compliance` (Rego, position 0) | all: hooked actions and gateway tool calls | a letter must not promise an outcome (`guaranteed`, `pre-approved`); a letter must not contain personal data (the `pii` annotator is bound to a PII guardrail config made for it); a recommendation may approve only with a clear fraud verdict |
 | `lending-compliance-cedar` (Cedar, position 1) | hooks | a decline letter must name a `reason_code` |
 
+The Rego manifest's tool catalog is an allowlist, and on gateway traffic the gateway names a call by
+its canonical action: `mcp:<server id>/<tool>`, `system:<tool>`, `skill:<skill id>`,
+`a2a:<agent card id>`. The ids exist only once an installation made the servers, the skill and the
+card, so the catalog names each by its name in braces (`"mcp:{brutor-demo-applications}/applications_get"`)
+and setup writes this installation's id in its place before it attaches the manifest. The catalog
+lists every tool of the AI System, the skills system server's `system:skills__*` tools included,
+and setup does not acknowledge a gateway impact: a catalog that misses one is refused when it is
+attached (`409 acs_gateway_impact_unacknowledged`, setup names the tools), instead of every call
+to it being refused `ACS_POLICY_DENIED`. The policy's rules read what the catalog says about a
+tool (`letter_field`, `requires_fraud_clearance`), never its name. `verify.py --acs` checks the
+attachment's `gateway_impact` refuses nothing.
+
 `./demo.sh acs-scene` (`verify.py --acs`) plays five letters through hooks (the
 Brutor policies and the manifests decide together): a decline without a reason code
 and a letter that promises an approval are refused by the manifests; a letter

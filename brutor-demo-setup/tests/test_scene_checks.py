@@ -379,12 +379,17 @@ ACS_DONE = {"event": "done", "run": "run-acs", "steps": [
 ]}
 
 
+NO_IMPACT = {"applies": True, "refused_tools": [], "refused_count": 0, "held_streams": False,
+             "points_not_evaluated": []}
+
+
 def acs_cp(over=None, policy=None):
     policy = policy or Policy("enforce")
     routes = {
         ("GET", POLICY): policy.get, ("PUT", POLICY): policy.put,
         ("GET", f"{HOOKS}/ai-systems/{GID}/acs-attachments"): {"attachments": [
-            {"name": "lending-compliance", "position": 0, "scope": "all", "mode": "enforce", "enabled": True},
+            {"name": "lending-compliance", "position": 0, "scope": "all", "mode": "enforce", "enabled": True,
+             "gateway_impact": NO_IMPACT},
             {"name": "lending-compliance-cedar", "position": 1, "scope": "hooks", "mode": "enforce", "enabled": True}]},
         ("GET", f"{HOOKS}/runs/run-acs/decisions"): {"decisions": [
             {"decision": "deny", "reason": "decline_letter_missing_reason_code"},
@@ -427,6 +432,19 @@ def test_a_missing_attachment_is_a_failure():
     rep = Rep()
     sc.acs(cp, rep, GID, spawn=Spawner([ACS_DONE]), sleep=never_sleep, environ={}, standin=quiet)
     assert rep.ok("acs.attachment") == [False, False]
+
+
+def test_a_catalog_that_misses_a_gateway_tool_is_a_failure():
+    """Every call to a tool the catalog does not name is refused ACS_POLICY_DENIED."""
+    impact = {**NO_IMPACT, "refused_tools": ["system:skills__read_resource"], "refused_count": 1}
+    cp, _ = acs_cp({("GET", f"{HOOKS}/ai-systems/{GID}/acs-attachments"): {"attachments": [
+        {"name": "lending-compliance", "position": 0, "scope": "all", "mode": "enforce", "enabled": True,
+         "gateway_impact": impact},
+        {"name": "lending-compliance-cedar", "position": 1, "scope": "hooks", "mode": "enforce", "enabled": True}]}})
+    rep = Rep()
+    sc.acs(cp, rep, GID, spawn=Spawner([ACS_DONE]), sleep=never_sleep, environ={}, standin=quiet)
+    assert rep.ok("acs.gateway_impact") == [False]
+    assert "acs.gateway_impact" in rep.failures
 
 
 def test_a_gateway_call_the_manifest_let_through_is_a_failure():

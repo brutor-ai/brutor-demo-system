@@ -21,33 +21,56 @@ intervention_points:
     policy:
       id: letters_rego
 # The catalog is the allowlist of every tool the manifest judges: the host tool the letters agent
-# reports through runtime hooks, and the tools of the AI System that pass through the gateway,
-# named by their canonical action. A tool missing here is refused (runtime_error:tool_unknown).
+# reports through runtime hooks, and every tool of the AI System that passes through the gateway,
+# named by its canonical action (mcp:<server id>/<tool>, system:<tool>, skill:<skill id>,
+# a2a:<agent card id>). A tool missing here is refused (runtime_error:tool_unknown).
+# The ids exist only once an installation made the server, skill or card, so the catalog names
+# each one by its name in braces ("mcp:{<server name>}/<tool>"), and setup writes the id of
+# that installation in its place before it attaches the manifest. A catalog that still misses a
+# tool of the AI System is refused by the Control Plane at attach time (setup does not acknowledge
+# the gateway impact), never at the first call.
+# Beside `description`, a tool may carry what the policy reads: `letter_field` names the argument
+# that holds a letter, `requires_fraud_clearance` marks the screening recommendation.
 tools:
   write_file:
     description: Write a file on the agent's host
     letter_field: body
-  "a2a:brutor-demo-fraud-screener":
+  "a2a:{brutor-demo-fraud-screener}":
     description: Fraud screening agent (A2A)
-  "mcp:brutor-demo-applications/applications_add_note":
+  "mcp:{brutor-demo-applications}/applications_add_note":
     description: Add a note to an application
-  "mcp:brutor-demo-applications/applications_get":
+  "mcp:{brutor-demo-applications}/applications_get":
     description: Read one application
-  "mcp:brutor-demo-applications/applications_hand_off":
+  "mcp:{brutor-demo-applications}/applications_hand_off":
     description: Hand an application to manual underwriting
-  "mcp:brutor-demo-applications/applications_list_pending":
+  "mcp:{brutor-demo-applications}/applications_list_pending":
     description: List pending applications
-  "mcp:brutor-demo-applications/applications_set_recommendation":
+  "mcp:{brutor-demo-applications}/applications_set_recommendation":
     description: Record the screening recommendation and the customer letter
     letter_field: customer_letter
-  "mcp:brutor-demo-applications/applications_stats":
+    requires_fraud_clearance: true
+  "mcp:{brutor-demo-applications}/applications_stats":
     description: Application statistics
-  "mcp:brutor-demo-credit-bureau/bureau_get_report":
+  "mcp:{brutor-demo-applications}/applications_update":
+    description: Update an application
+  "mcp:{brutor-demo-credit-bureau}/bureau_get_report":
     description: Credit report
-  "mcp:brutor-demo-credit-bureau/bureau_verify_identity":
+  "mcp:{brutor-demo-credit-bureau}/bureau_verify_identity":
     description: Identity verification
-  "skill:affordability-check":
+  "skill:{affordability-check}":
     description: Affordability check (skill)
+  "system:skills__list":
+    description: List the AI System's skills
+  "system:skills__load":
+    description: Load a skill
+  "system:skills__read_resource":
+    description: Read a resource of a loaded skill
+  "system:skills__render_template":
+    description: Render a template of a loaded skill
+  "system:skills__run_script":
+    description: Run a script of a loaded skill
+  "system:skills__close":
+    description: Close a loaded skill
 # Served by the Brutor guardrail config the operator binds to `pii`. The endpoint below is stored
 # with the manifest and never called.
 annotators:

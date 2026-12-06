@@ -429,6 +429,15 @@ def check_attachments(cp: Any, rep: Any, gid: str) -> None:
                                    f"{row.get('mode')} enabled {row.get('enabled')}",
                  bool(row) and row.get("position") == position and row.get("scope") == scope
                  and row.get("mode") == "enforce" and row.get("enabled") is True)
+        if scope != "hooks":
+            # A tool of the AI System the catalog does not name is refused on every call.
+            impact = row.get("gateway_impact") if isinstance(row.get("gateway_impact"), dict) else {}
+            refused = impact.get("refused_tools") or []
+            rep.line("acs.gateway_impact", f"{name}: the catalog names every gateway tool of the AI System"
+                     if not refused and impact else
+                     f"{name}: the gateway would refuse {impact.get('refused_count', '?')} tool(s): "
+                     f"{', '.join(map(str, refused[:10]))}",
+                     bool(impact) and not refused and impact.get("refused_count") == 0)
 
 
 ACS_REASONS = ("decline_letter_missing_reason_code", "letter_promissory_language", "letter_contains_pii")
