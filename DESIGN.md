@@ -730,7 +730,13 @@ and `scene_policies.installed_manifest` writes this installation's ids in their 
 (`setup.acs_catalog_ids`). The catalog lists every tool of the AI System, so setup
 acknowledges no gateway impact: a missing tool is a `409` at attach time naming it,
 never an `ACS_POLICY_DENIED` on the agents' calls. The Rego rules read catalog
-attributes (`letter_field`, `requires_fraud_clearance`), never a tool name. One intervention point
+attributes (`letter_field`, `requires_fraud_clearance`), never a tool name. The PII rule
+counts only hits inside the letter: the annotator reads the whole target as RFC 8785
+JSON and reports byte offsets, so the policy locates the letter's text in
+`json.marshal(target)` (keys sorted, as RFC 8785) and refuses on an overlapping span; a
+letter it cannot locate refuses on any hit (fail closed). Without it the application id
+`APP-YYYYMMDD-NNNN`, phone-shaped to the built-in detector, refused every recommendation
+and every letter written under its id. One intervention point
 binds one policy, so the Rego and Cedar halves are two attachments. The Rego
 manifest's `pii` annotator declares an endpoint that is never called; it is bound to
 a PII guardrail config made for it (no surface, no group: it scans no traffic).

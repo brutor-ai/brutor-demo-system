@@ -815,6 +815,12 @@ to it being refused `ACS_POLICY_DENIED`. The policy's rules read what the catalo
 tool (`letter_field`, `requires_fraud_clearance`), never its name. `verify.py --acs` checks the
 attachment's `gateway_impact` refuses nothing.
 
+The letter's PII rule counts only what the `pii` annotator found **in the letter**. The annotator
+reads the whole policy target (all the call's arguments, as canonical JSON) and reports each hit as
+byte offsets into it; the policy finds the letter's text there and refuses only a hit inside it. An
+application id such as `APP-20261206-0001`, which the built-in detector reads as a phone number, or
+a file path that carries it, does not refuse the recommendation or the letter it goes with.
+
 `./demo.sh acs-scene` (`verify.py --acs`) plays five letters through hooks (the
 Brutor policies and the manifests decide together): a decline without a reason code
 and a letter that promises an approval are refused by the manifests; a letter

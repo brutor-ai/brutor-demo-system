@@ -16,7 +16,7 @@ from test_runtime_hooks import FakeCP
 
 GID, FID, EDGE = "rg-demo", "rg-fraud", "dep-1"
 #: sha256 over the relative paths and bytes of acs/lending-compliance/ (the customer manifests as supplied)
-PINNED = "93478af064ac309c8e19aedfa4d7dabc27e1e2635888144e19a8ce0d2292b9e7"
+PINNED = "f70ec2906e9b07868bf2db26d384b1e31cba5163d337f9197d0fa00aadf01e7b"
 POLICIES = f"/v1/admin/ai-systems/{GID}/run-policies"
 ATTACH = f"{setup.RUNTIME_HOOKS_PREFIX}/ai-systems/{GID}/acs-attachments"
 
@@ -198,6 +198,46 @@ def test_the_recommendation_rule_reads_the_catalog_never_a_tool_name():
     manifest = (Path(sp.ACS_DIR) / "manifest.yaml").read_text()
     entry = manifest.split(f'/{sp.ACS_GATEWAY_TOOL}":', 1)[1].split('\n  "', 1)[0]
     assert "requires_fraud_clearance: true" in entry and "letter_field: customer_letter" in entry
+
+
+def letter_byte_range(target, field):
+    """letters.rego's arithmetic, in Python: the byte range of the letter's text inside the
+    canonical JSON (RFC 8785, keys sorted) the `pii` annotator reads and counts its hit
+    offsets into."""
+    canonical = json.dumps(target, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    key = json.dumps(field) + ":"
+    letter = json.dumps(target[field], ensure_ascii=False)
+    at = canonical.index(key + letter)                        # characters, as Rego's indexof
+    start = len(canonical[:at].encode()) + len(key.encode()) + 1
+    return canonical.encode(), start, start + len(letter.encode()) - 2
+
+
+@pytest.mark.parametrize("letter", [
+    "Dear applicant, call +46 70 123 4567.",
+    "Kära sökande — \"tack\"\tring +46 70 123 4567 €.",
+])
+def test_the_letter_rule_locates_the_letter_in_what_the_annotator_read(letter):
+    """A hit in the application id (phone-shaped to the built-in detector) is outside the
+    letter; the same number inside the letter is inside it, byte for byte."""
+    target = {"application_id": "APP-20261206-0001", "customer_letter": letter, "amount_eur": 12000,
+              "rationale": "Rule applied: none."}
+    text, start, end = letter_byte_range(target, "customer_letter")
+    assert text[start:end].decode() == json.dumps(letter, ensure_ascii=False)[1:-1]
+    phone = "+46 70 123 4567".encode()
+    in_letter = text.index(phone)
+    assert start <= in_letter and in_letter + len(phone) <= end
+    in_id = text.index(b"20261206-0001")
+    assert not (in_id < end and in_id + len(b"20261206-0001") > start)
+
+
+def test_the_letter_rule_counts_only_hits_in_the_letter_and_fails_closed():
+    rego = (Path(sp.ACS_DIR) / "policy" / "letters.rego").read_text()
+    rule = rego.split('"reason": "letter_contains_pii"', 1)[1].split("} else", 1)[0]
+    assert "pii_in_letter" in rule and "input.annotations.pii.passed == false" not in rule
+    assert "canonical := json.marshal(input.policy_target.value)" in rego
+    assert "span.start < letter_end" in rego and "span.end > letter_start" in rego
+    # a letter the rule cannot find in the annotator's text: any hit refuses
+    assert "not letter_member_at >= 0" in rego
 
 
 def test_the_cedar_manifest_carries_its_policy_file_verbatim():
