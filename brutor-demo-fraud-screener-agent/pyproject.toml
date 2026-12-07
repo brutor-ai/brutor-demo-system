@@ -4,20 +4,29 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "brutor-demo-fraud-screener-agent"
-version = "0.2.0"
+version = "0.3.0"
 description = "Brutor Demo System: mock Fraud and Sanctions Screener, an A2A remote agent that echoes the gateway's delegation chain on its own model call."
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 dependencies = [
     "starlette>=0.37,<2",
     "uvicorn>=0.30,<1",
     "httpx>=0.27,<1",
-    # The SPIFFE Workload API client (Apache-2.0): fetches the agent's JWT-SVID.
+    # Workload identity for the gateway (Apache-2.0): the X.509-SVID over mutual TLS
+    # (mtls=True, the spiffe extra). 0.2.0 is the first release with mutual TLS.
+    "brutor-agent-auth[spiffe]>=0.2.0,<0.3",
+    # The SPIFFE Workload API client (Apache-2.0), used directly as well: the
+    # JWT-SVID the probes present, and the federated bundle they read.
     "spiffe>=0.4,<0.5",
+    "cryptography>=46,<51",
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "respx>=0.21"]
+# Enterprise Edition variant (BRUTOR_DEMO_RUNTIME_HOOKS=1): the screener joins its
+# caller's run through runtime hooks when its AI System requires them. Licensed for
+# the Enterprise Edition; until it is on PyPI, install from the wheels demo.sh stages.
+runtime-hooks = ["brutor-runtime-hooks>=0.2,<0.3"]
 
 [project.scripts]
 fraud-screener = "fraud_screener.__main__:main"

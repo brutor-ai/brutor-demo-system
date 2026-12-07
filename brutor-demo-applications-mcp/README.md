@@ -30,11 +30,12 @@ Bare names, exactly as the gateway exposes them.
 
 | Tool | Read-only | Arguments | Returns |
 |---|---|---|---|
-| `applications_list_pending` | yes | `limit` (int, default 10, max 100), optional `after` (page cursor: the last `application_id` of the previous page) | `[{application_id, received_at, amount_eur, purpose_short}]`, status `received`, oldest first (by `received_at`, then id), only those after the cursor |
+| `applications_list_pending` | yes | `limit` (int, default 10, max 100), optional `after` (page cursor: the last `application_id` of the previous page) | `[{application_id, received_at, amount_eur, version, purpose_short}]`, status `received`, oldest first (by `received_at`, then id), only those after the cursor |
 | `applications_get` | yes | `application_id` | The full record (below), or `{ok: false, error: "not_found"}` |
-| `applications_set_recommendation` | **no** | `application_id`, `recommendation` (approve, refer, decline), `amount_eur`, `rationale`, `risk_band`, `affordability_class`, `fraud_verdict`, `customer_letter` | `{ok: true, application_id, status: "screened", recommendation, screened_at}`; `{ok: false, error: "already_screened"}` on a second call; `{ok: false, error: "invalid_recommendation"}` for anything but the three values; `{ok: false, error: "in_manual_review"}` once handed off |
+| `applications_set_recommendation` | **no** | `application_id`, `recommendation` (approve, refer, decline), `amount_eur`, `rationale`, `risk_band`, `affordability_class`, `fraud_verdict`, `customer_letter`, `application_version` (the record version the recommendation was decided against) | `{ok: true, application_id, status: "screened", recommendation, screened_at, version}`; `{ok: false, error: "version_conflict", application_id, expected_version, current_version}` when the application changed since; `{ok: false, error: "already_screened"}` on a second call; `{ok: false, error: "invalid_recommendation"}` for anything but the three values; `{ok: false, error: "in_manual_review"}` once handed off |
 | `applications_add_note` | no | `application_id`, `note` | `{ok: true, application_id, notes_count}` |
 | `applications_hand_off` | no (idempotent) | `application_id`, `reason` | Moves a `received` application to `needs_manual_review` (no longer pending) and keeps the reason as a note: `{ok: true, application_id, status: "needs_manual_review", handed_off_at}`; again on a handed-off one: `{ok: true, ..., already: true}`; `already_screened`, `not_found`, `empty_reason` otherwise |
+| `applications_update` | no | `application_id`, `changes` (only `requested_amount_eur`, `term_months`, `purpose`, `monthly_income_eur`, `monthly_expenses_eur`, `existing_debt_monthly_eur`) | `{ok: true, application_id, version, changed}` and the record's `version` goes up by one; `{ok: false, error: "invalid_change", changeable}` for any other key, none, or a value that is not of the field's type; `not_found`; `not_updatable` for a screened application or one in manual review. The administrator's tool: setup does not grant it to the screening agent |
 | `applications_stats` | yes | none | `{total, by_status, by_recommendation, generated_total, as_of}` |
 
 Errors are returned as ordinary results with `ok: false` (never as JSON-RPC errors), so
@@ -137,7 +138,7 @@ mix. Each application first draws its target affordability class (comfortable 65
 tight 25, unaffordable 10, in percent), its amount and its term, and then an
 income plus expense and existing-debt ratios that place the annuity installment inside
 that class's band under the real policy in
-`brutor-demo-affordability-skill/scripts/affordability.py` (9.5 percent annuity; DTI
+`brutor-demo-affordability-skill/affordability-check/scripts/affordability.py` (9.5 percent annuity; DTI
 after at most 0.35 and disposable at least 600 EUR is comfortable; DTI at most 0.45 and
 disposable at least 300 EUR is tight; everything else is unaffordable). Unaffordable
 applicants are squeezed by expenses and existing debt rather than by implausibly low
@@ -260,3 +261,12 @@ src/applications_mcp/
   requeue.py                  CLI: python -m applications_mcp.requeue APP-... | --all
 tests/                        pytest, in-process, no network
 ```
+
+## Record versions
+
+Every record carries `version` (an integer, 1 when generated), returned by `applications_get`
+and listed in `applications_list_pending`. `applications_set_recommendation`,
+`applications_hand_off` and `applications_update` bump it by one; `applications_add_note`
+does not (an approval hold adds a note and later re-issues the identical call). The store
+format is `STORE_VERSION` 2; a store from before record versions is not migrated: delete
+`applications.json` and let the generator start again.

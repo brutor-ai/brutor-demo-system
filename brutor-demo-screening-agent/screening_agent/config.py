@@ -34,7 +34,7 @@ def _llm_api(name: str, default: str) -> str:
     return value
 
 
-CREDENTIALS = ("workload", "api_key")
+CREDENTIALS = ("dpop", "workload", "api_key")
 
 
 def _credential(name: str, default: str) -> str:
@@ -47,10 +47,15 @@ def _credential(name: str, default: str) -> str:
 @dataclass
 class Settings:
     gateway_url: str = "http://core:8100"
-    # The credential the agent presents (credential.py): "workload", a JWT-SVID
-    # from the SPIRE Agent's Workload API at SPIFFE_ENDPOINT_SOCKET with audience
-    # workload_audience; or "api_key", BRUTOR_API_KEY (development stage only).
-    credential: str = "workload"
+    # The gateway's public URL (BRUTOR_GATEWAY_PUBLIC_URL, as the gateway itself
+    # is configured): the base of the URL each DPoP proof names. Empty: gateway_url.
+    gateway_public_url: str = ""
+    # The credential the agent presents (credential.py): "dpop", its JWT-SVID
+    # (SPIRE Agent's Workload API at SPIFFE_ENDPOINT_SOCKET, audience
+    # workload_audience) exchanged for a DPoP-bound token, with a proof on
+    # every request; "workload", the JWT-SVID as a bearer token; or "api_key",
+    # BRUTOR_API_KEY (development stage only).
+    credential: str = "dpop"
     spiffe_endpoint_socket: str = ""
     workload_audience: str = "brutor"
     api_key: str = ""
@@ -104,7 +109,8 @@ class Settings:
     def from_env(cls) -> "Settings":
         return cls(
             gateway_url=_env("BRUTOR_GATEWAY_URL", "http://core:8100").rstrip("/"),
-            credential=_credential("BRUTOR_CREDENTIAL", "workload"),
+            gateway_public_url=_env("BRUTOR_GATEWAY_PUBLIC_URL").rstrip("/"),
+            credential=_credential("BRUTOR_CREDENTIAL", "dpop"),
             spiffe_endpoint_socket=_env("SPIFFE_ENDPOINT_SOCKET"),
             workload_audience=_env("BRUTOR_WORKLOAD_AUDIENCE", "brutor"),
             api_key=_env("BRUTOR_API_KEY"),

@@ -21,7 +21,7 @@ import pytest
 
 from screening_agent import outcomes
 from screening_agent.approvals import PendingApprovals, resolve_pending
-from screening_agent.gateway import DelegateDeviated, Gateway
+from screening_agent.gateway import DelegateDeviated, Gateway, HeldRun
 from screening_agent.graph import process_application
 from screening_agent.scheduler import RetryTracker, Scheduler
 from tests.fake_gateway import SAMPLE_APPLICATION, FakeGateway, settings_for_tests
@@ -142,11 +142,20 @@ def _graph_exit(tmp_path, name, **fake_attrs):
     return fake, result.outcome
 
 
-def _approval_exit(tmp_path, name, status, *, intercept=None, apply_failures=1):
+def _approval_exit(tmp_path, name, status, *, intercept=None, apply_failures=1, through_hold=False):
+    """A stored hold resolved with `status`. `through_hold`: the hold is raised
+    by a screening first (its run, opened and held, is the one the approved
+    retry re-joins), else seeded in the store."""
     settings, fake, store, _ = _env(tmp_path, name)
-    store.add("APP-20260923-001", "apr-1", ARGS, "bds-x")
     fake.approval_rule = lambda args: args["recommendation"] == "decline"
-    fake.approval_statuses = {"apr-1": status}
+    if through_hold:
+        fake.drafter_recommendation = "decline"
+        assert _screen(fake, settings, store).outcome == "application_processed.held_for_underwriter"
+        [entry] = store.all()
+        fake.approval_statuses = {entry["approval_id"]: status}
+    else:
+        store.add("APP-20260923-001", "apr-1", ARGS, HeldRun("bds-x"))
+        fake.approval_statuses = {"apr-1": status}
     fake.intercept = intercept
     gw = fake.gateway(settings)
     for _ in range(apply_failures):
@@ -204,6 +213,7 @@ def walk_exits(tmp_path) -> dict[str, list[FakeGateway]]:
     # approvals: applied, rejected -> hand-off, expired -> renewed, expired past
     # RERAISE_MAX -> hand-off, hand-off unavailable -> note, apply refused 3x -> note
     note(_approval_exit(tmp_path, "applied", {"status": "approved", "approval_token": "t"}))
+    note(_approval_exit(tmp_path, "applied-held", {"status": "approved", "approval_token": "t"}, through_hold=True))
     note(_approval_exit(tmp_path, "rejected", {"status": "rejected"}))
     note(_approval_exit(tmp_path, "renewed", {"status": "expired"}))
     note(_approval_exit(tmp_path, "noted", {"status": "rejected"}, intercept=_unknown_tool("applications_hand_off")))
@@ -260,7 +270,7 @@ def test_approval_exits(tmp_path):
     # past RERAISE_MAX the lapsed hold is handed off
     settings, fake, store, _ = _env(tmp_path, "e")
     settings.reraise_max = 1
-    store.add("APP-20260923-001", "apr-1", dict(ARGS), "bds-x")
+    store.add("APP-20260923-001", "apr-1", dict(ARGS), HeldRun("bds-x"))
     store.update(dict(store.all()[0], reraise_count=1))
     fake.approval_statuses = {"apr-1": {"status": "expired"}}
     resolve_pending(fake.gateway(settings), settings, store)
@@ -336,7 +346,7 @@ def test_a_paging_tick_stays_within_its_evidence(tmp_path):
     for i in range(30):
         app_id = f"APP-H-{i:03d}"
         fake.add_application(app_id, f"2026-09-01T00:{i:02d}:00Z")
-        store.add(app_id, f"apr-{i}", {"application_id": app_id}, "bds-x")
+        store.add(app_id, f"apr-{i}", {"application_id": app_id}, HeldRun("bds-x"))
         fake.approval_statuses[f"apr-{i}"] = {"status": "pending"}
     fake.statuses[SAMPLE_APPLICATION["application_id"]] = "screened"
     Scheduler(settings, fake.gateway(settings), store, RetryTracker(d)).tick()
@@ -389,6 +399,13 @@ DEVIATIONS = {
     # header and metadata disagree
     "disagree-id": dict(fraud_outcome_carrier="both", fraud_metadata_override={"brutor.outcome.id": "screening_completed.clear"}, fraud_verdict="hit"),
     "disagree-conformance": dict(fraud_outcome_carrier="both", fraud_metadata_override={"brutor.outcome.conformance": "undeclared"}),
+    # the gateway judged the basis the delegate gave (contract 13.3, C-20)
+    "basis-missing": dict(fraud_basis_conformance="missing"),
+    "basis-invalid": dict(fraud_basis_conformance="invalid"),
+    "basis-none": dict(fraud_basis_conformance="none"),
+    "basis-not-judged": dict(fraud_basis_conformance=None),
+    "basis-unknown-value": dict(fraud_basis_conformance="fine"),
+    "basis-disagree": dict(fraud_outcome_carrier="both", fraud_metadata_override={"brutor.outcome.basis_conformance": "missing"}),
 }
 
 
@@ -402,9 +419,9 @@ def test_a_deviating_delegate_fails_the_run_like_an_unreachable_one(settings, fa
     assert result.state == "errored" and result.outcome is None
     assert result.failure.label() == "system/delegate_deviated", result.error
     assert result.error.startswith("DelegateDeviated:")
-    # nothing recorded; the run is closed errored via the derived root (the classifier answered)
+    # nothing recorded; the run is closed errored by its handle
     assert fake.recorded == [] and fake.notes == []
-    assert fake.run_ends == [{"root": "root-derived-0001", "body": {"state": "errored"}}]
+    assert fake.run_ends == [{"root": result.root, "body": {"state": "errored"}}]
     # the graph stopped at fraud_screen: no drafter call
     assert [c.kind for c in fake.calls if c.kind in ("llm", "a2a")] == ["llm", "a2a"]
 
@@ -454,3 +471,66 @@ def test_a_failed_task_is_delegate_failed_before_any_outcome_check(settings, fak
         gw.a2a_delegate("agentcard-fraud", "screening.fraud_sanctions", {"full_name": "A"})
     assert not isinstance(info.value, DelegateDeviated)
     assert classify_failure(info.value).label() == "system/delegate_failed"
+
+
+def test_the_applied_decision_closes_the_held_run_within_its_evidence(tmp_path):
+    """The approved retry is a step of the held run: that run, the screening
+    and its hold included, is what underwriter_decision_applied is judged on."""
+    fake = _approval_exit(tmp_path, "rejoin", {"status": "approved", "approval_token": "t"}, through_hold=True)
+    [calls] = [cs for n, cs in fake.runs().items() if n.startswith("opened-")]
+    closes = [c.outcome_id for c in calls if c.outcome_id and c.headers.get("x-brutor-run-end")]
+    assert closes[-2:] == ["application_processed.held_for_underwriter", "application_processed.underwriter_decision_applied"]
+    expect = _merged_expect("application_processed.underwriter_decision_applied")
+    assert "max_actions" not in expect and "max_model_calls" not in expect
+    assert "applications_set_recommendation" in expect["requires_capabilities"]
+
+
+# ---- the outcome basis (the outcome basis Phase A, contract 13.3) ----------------------------------
+
+
+@pytest.mark.parametrize("carrier", ["header", "metadata", "both"])
+@pytest.mark.parametrize("basis_conformance", ["ok", "capped"])
+def test_ok_and_capped_basis_decide_the_run(settings, fake, tmp_path, carrier, basis_conformance):
+    fake.fraud_outcome_carrier = carrier
+    fake.fraud_basis_conformance = basis_conformance
+    result = process_application(fake.gateway(settings), settings, PendingApprovals(tmp_path), "APP-20260923-001")
+    assert result.state == "completed"
+
+
+def test_the_payload_names_the_record_and_its_version(settings, fake, tmp_path):
+    fake.application["version"] = 7
+    process_application(fake.gateway(settings), settings, PendingApprovals(tmp_path), "APP-20260923-001")
+    [payload] = fake.a2a_payloads
+    assert payload["application_id"] == "APP-20260923-001" and payload["application_version"] == 7
+    # the same version is what the recommendation is decided against
+    assert fake.recorded[0]["args"]["application_version"] == 7
+
+
+def test_a2a_delegate_returns_the_basis_conformance_and_caller_basis(settings, fake):
+    gw = fake.gateway(settings)
+    fake.fraud_basis_conformance = "capped"
+    with gw.run("bds-APP-1-X"):
+        answer = gw.a2a_delegate("agentcard-fraud", "screening.fraud_sanctions",
+                                 {"full_name": "A", "bureau": {}, "application_id": "APP-1", "application_version": 3},
+                                 expected_outcomes=FRAUD_EXPECTED)
+    assert answer.basis_conformance == "capped"
+    assert answer.basis.startswith("record=application:APP-1@3;")
+
+
+def test_a_basis_header_wins_over_nothing_and_metadata_is_the_fallback(settings, fake):
+    for carrier in ("header", "metadata"):
+        fake.fraud_outcome_carrier = carrier
+        gw = fake.gateway(settings)
+        with gw.run(f"bds-APP-1-{carrier}"):
+            answer = gw.a2a_delegate("agentcard-fraud", "screening.fraud_sanctions",
+                                     {"full_name": "A", "bureau": {}, "application_id": "APP-1", "application_version": 1})
+        assert answer.basis_conformance == "ok" and answer.basis
+
+
+def test_a_stale_version_is_a_tool_error_and_nothing_is_recorded(settings, fake, tmp_path):
+    """The record changed after intake read it: the recommendation is refused at the system of record."""
+    fake.current_versions["APP-20260923-001"] = 2
+    result = process_application(fake.gateway(settings), settings, PendingApprovals(tmp_path), "APP-20260923-001")
+    assert result.state == "errored" and result.outcome is None
+    assert "version_conflict" in (result.error or "")
+    assert fake.recorded == []

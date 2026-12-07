@@ -1,5 +1,8 @@
 {
  "dates": {
   "2026-07-28": "Model Context Protocol specification revision: the stateless revision the demo's MCP servers implement and the screening agent speaks"
+ },
+ "rfcs": {
+  "9449": "OAuth 2.0 Demonstrating Proof of Possession (DPoP)"
  }
 }

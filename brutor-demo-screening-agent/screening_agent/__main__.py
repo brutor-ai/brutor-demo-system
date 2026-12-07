@@ -13,8 +13,9 @@ import sys
 
 from .approvals import PendingApprovals
 from .config import Settings
-from .gateway import Gateway
+from .gateway import Gateway, install_handle_redactor
 from .graph import process_application
+from .letters import RuntimeHooksUnavailable, load_sdk, runtime_hooks_requested
 from .scheduler import RetryFileError, RetryTracker, Scheduler
 
 
@@ -43,6 +44,8 @@ def _main(argv: list[str] | None = None) -> int:
         level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # No run handle reaches the log, whichever library writes the line.
+    install_handle_redactor()
     log = logging.getLogger("screening_agent")
     if args.requeue or args.requeue_all_skipped:
         # Local state only (DATA_DIR); needs no gateway settings.
@@ -59,6 +62,15 @@ def _main(argv: list[str] | None = None) -> int:
     if missing:
         log.error("missing required settings: %s", ", ".join(missing))
         return 2
+    try:
+        if runtime_hooks_requested():
+            # Enterprise Edition variant: the letter tool asks the gateway
+            # first, so a missing package stops the agent here.
+            load_sdk()
+            log.info("runtime hooks on: the decision letter is written through the gateway's Decision API")
+    except (ValueError, RuntimeHooksUnavailable) as exc:
+        log.error("%s", exc)
+        return 2
     settings.data_dir.mkdir(parents=True, exist_ok=True)
 
     gw = Gateway(settings)
@@ -72,14 +84,16 @@ def _main(argv: list[str] | None = None) -> int:
                   f"screening it again would raise a duplicate hold. Use --force to override.")
             return 3
         result = process_application(gw, settings, store, args.application)
-        print(f"run={result.run_id} state={result.state} outcome={result.outcome or '-'}" + (f" error={result.error}" if result.error else ""))
+        print(f"run={result.run_id} root={result.root or '-'} state={result.state} outcome={result.outcome or '-'}"
+              + (f" error={result.error}" if result.error else ""))
         return 0 if result.state == "completed" else 1
 
     scheduler = Scheduler(settings, gw, store)
     if args.once:
         summary = scheduler.tick()
         for item in summary.get("processed", []):
-            print(f"{item['application_id']}: run={item['run_id']} state={item['state']} outcome={item['outcome'] or '-'}")
+            print(f"{item['application_id']}: run={item['run_id']} root={item.get('root') or '-'} state={item['state']} "
+                  f"outcome={item['outcome'] or '-'}")
         print(f"approvals: {summary.get('approvals')}; skipped: {summary.get('skipped')}; handed off: {summary.get('handed_off')}")
         if summary.get("backoff"):
             print(f"backoff: {summary['backoff']}")

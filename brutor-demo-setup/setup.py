@@ -28,21 +28,27 @@ The administrator's password is never a literal: it comes from
 ADMIN_PASSWORD, or BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD (the name Brutor's own `.env`
 uses), or the Brutor `.env` file named by BRUTOR_ENV_FILE.
 Writes `.demo.env` for docker compose; an existing `.demo.env` is read first
-so re-runs keep API keys whose plaintext can no longer be re-minted.
+so re-runs keep the API-key walkthrough's keys, whose plaintext cannot be
+read back.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import tomllib
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+import scene_policies
 
 try:
     import requests
@@ -56,8 +62,12 @@ except ImportError:  # pragma: no cover
         sys.exit(2)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import skill_files  # noqa: E402  (SKILL.md frontmatter/body split and the sidecar, as the admin API takes them)
+import tool_prices  # noqa: E402  (the cost scene's declarations, shared with verify.py)
+import run_policy_scenes as rps  # noqa: E402  (the run-policy scene: its declarations and judgements, shared with verify.py)
 SYSTEM_ROOT = os.path.dirname(HERE)
-SKILL_DIR = os.path.join(SYSTEM_ROOT, "brutor-demo-affordability-skill")
+SKILL_DIR = os.path.join(SYSTEM_ROOT, "brutor-demo-affordability-skill", "affordability-check")
 DOCS_DIR = os.path.join(HERE, "docs")
 ENV_FILE = os.path.join(HERE, ".env")
 DEMO_ENV_FILE = os.path.join(HERE, ".demo.env")
@@ -172,20 +182,151 @@ APPLICATIONS_CONTAINER_URL = "http://brutor-demo-applications-mcp:3014"
 BUREAU_CONTAINER_URL = "http://brutor-demo-credit-bureau-mcp:3015"
 FRAUD_CONTAINER_URL = "http://brutor-demo-fraud-screener-agent:9200"
 
-# Workload identity. The demo's SPIRE (docker-compose.yml, spire/) issues each
-# agent a JWT-SVID; the gateway verifies it against the keys the SPIRE OIDC
-# Discovery Provider publishes and resolves the agent identity whose subject is
-# the token's SPIFFE ID. The issuer is the `jwt_issuer` in spire/server.conf.
+# Workload identity. The demo's SPIRE (docker-compose.yml, spire/) is the
+# trust domain borealis.example: it issues each agent a JWT-SVID and an
+# X.509-SVID. The gateway verifies both against the trust bundle the demo's
+# SPIRE Server publishes at its bundle endpoint (https_web, its certificate
+# signed by Brutor Agent Control's installation CA, demo.sh), the one key
+# authority of the identity provider: no JWKS URI, no static PEM. The issuer
+# is the `jwt_issuer` of spire/server.conf (the `iss` of every JWT-SVID); the
+# OIDC Discovery Provider at that address stays for other relying parties.
 SPIRE_TRUST_DOMAIN = "borealis.example"
-SPIRE_OIDC_ISSUER = "http://brutor-demo-spire-oidc:8008"
-SPIRE_JWKS_URI = f"{SPIRE_OIDC_ISSUER}/keys"
+SPIRE_OIDC_ISSUER = "https://brutor-demo-spire-oidc:8443"
+SPIRE_BUNDLE_ENDPOINT = "https://brutor-demo-spire-server:8444"
+BUNDLE_SOURCE_LABEL = "Borealis SPIRE bundle endpoint"
 WORKLOAD_AUDIENCE = "brutor"
 WORKLOAD_IDP_NAME = "Borealis SPIRE (demo)"
 SCREENING_SPIFFE_ID = f"spiffe://{SPIRE_TRUST_DOMAIN}/brutor-demo/screening-agent"
 FRAUD_SPIFFE_ID = f"spiffe://{SPIRE_TRUST_DOMAIN}/brutor-demo/fraud-screener-agent"
-# The credential the agents present (BRUTOR_CREDENTIAL in .demo.env): `workload`,
-# or `api_key` for the development-stage walkthrough only.
-AGENT_CREDENTIAL = os.environ.get("BRUTOR_CREDENTIAL", "workload").strip().lower() or "workload"
+# The .NET letters agent (Enterprise Edition scene): a third workload with an identity of its own.
+DOTNET_DIST = "brutor-demo-dotnet-letters"
+DOTNET_IDENTITY = "brutor-demo-dotnet-letters"
+DOTNET_SPIFFE_ID = f"spiffe://{SPIRE_TRUST_DOMAIN}/brutor-demo/dotnet-letters"
+# The gateway's own trust domain (the package's SPIRE, `docker-start.sh --with-spire`):
+# its mutual-TLS listener's certificate is the X.509-SVID of GATEWAY_SPIFFE_ID,
+# and the demo's SPIRE federates with it so the fraud screener verifies it.
+GATEWAY_TRUST_DOMAIN = "brutor.local"
+GATEWAY_SPIFFE_ID = f"spiffe://{GATEWAY_TRUST_DOMAIN}/brutor-core"
+# How long setup waits for the gateway to load the demo's trust bundle.
+BUNDLE_WAIT_SECONDS = int(os.environ.get("BUNDLE_WAIT_SECONDS", "90"))
+# How the agents authenticate (BRUTOR_DEMO_AUTH in .env): `workload`,
+# their workload identity with proof of possession, or `api_key` for the
+# development-stage walkthrough only.
+DEMO_AUTH = os.environ.get("BRUTOR_DEMO_AUTH", "workload").strip().lower() or "workload"
+# What each agent presents with workload identity, and the credential binding
+# of its identity: the screening agent a DPoP-bound token (binding `pop`), the
+# fraud screener its X.509-SVID over mutual TLS (binding `mtls`). A binding is
+# enforced at authentication on every call and at every lifecycle stage: a
+# bearer JWT-SVID of either agent is refused (403 CREDENTIAL_BINDING_REQUIRED),
+# and their earlier bearer calls stop counting against the high-risk floor.
+# The binding of an identity that any credential authenticates, API keys
+# included: the API-key walkthrough's (the Control Plane's
+# CREDENTIAL_BINDING_ANY).
+CREDENTIAL_BINDING_ANY = "any"
+AGENT_FORMS = {
+    "screening": {"credential": "dpop", "binding": "pop"},
+    "fraud": {"credential": "mtls", "binding": "mtls"},
+}
+# The hosts the gateway itself connects to for the demo: the trust bundle, the
+# two MCP servers, the fraud screener's A2A endpoint. Each is a private address
+# on the docker network, which the gateway refuses unless its
+# BRUTOR_OUTBOUND_ALLOW_HOSTS admits it (preflight checks, before anything is
+# created).
+CORE_OUTBOUND_HOSTS = (
+    "brutor-demo-spire-server",
+    "brutor-demo-applications-mcp",
+    "brutor-demo-credit-bureau-mcp",
+    "brutor-demo-fraud-screener-agent",
+)
+BRUTOR_NETWORK = os.environ.get("BRUTOR_NETWORK", "brutor-network").strip() or "brutor-network"
+
+# The credential levels, weakest first, and the level of production an AI
+# System's agents must reach. In production (`active`, `deprecated`, `retired`)
+# an AI System requires workload identity; a high-risk one (EU AI Act tier
+# `high` or `unacceptable`) requires proof of possession (`workload_pop`: a
+# DPoP-bound token, or an X.509-SVID over mutual TLS), and no gate exception or
+# tenant setting lowers that floor. The demo's agents present both forms of
+# proof of possession, so they reach `workload_pop`, and both AI Systems go to
+# production.
+CREDENTIAL_LEVELS = ("key", "bound_key", "workload", "workload_pop")
+HIGH_RISK_TIERS = ("high", "unacceptable")
+AGENT_LEVEL = "workload_pop"
+
+
+def level_rank(level: str) -> int:
+    return CREDENTIAL_LEVELS.index(level)
+
+
+def production_floor(risk_tier: Optional[str]) -> str:
+    """The credential level an AI System of `risk_tier` requires in production."""
+    return "workload_pop" if (risk_tier or "").lower() in HIGH_RISK_TIERS else "workload"
+
+
+# The lifecycle gate's identity requirement, and its reason when the level an
+# AI System would require in production cannot be presented (whatever its
+# traffic): this installation offers no credential form at it, or an agent of
+# the system cannot present one.
+IDENTITY_REQUIREMENT = "workload_identity_enforced"
+LEVEL_NOT_PRESENTABLE = "required_level_not_presentable"
+
+
+def gate_identity_answer(lifecycle: Any) -> Optional[Dict[str, Any]]:
+    """The gate's unmet identity requirement of the move into `active`, as
+    `GET /v1/admin/ai-systems/{id}/lifecycle` states it; None when the gate
+    would let the system in (or offers no such move)."""
+    transitions = lifecycle.get("transitions") if isinstance(lifecycle, dict) else None
+    for option in transitions or []:
+        if not isinstance(option, dict) or option.get("to_stage") != "active":
+            continue
+        for req in option.get("unmet") or []:
+            if isinstance(req, dict) and req.get("key") == IDENTITY_REQUIREMENT:
+                return req
+    return None
+
+
+def gate_hold_text(req: Optional[Dict[str, Any]]) -> Optional[str]:
+    """What the gate says about holding a system out of production: its
+    reasons and its detail; None when it names no reason."""
+    if not req:
+        return None
+    reasons = [r for r in (req.get("unmet_reasons") or []) if isinstance(r, str)]
+    detail = req.get("detail") or ""
+    return f"{IDENTITY_REQUIREMENT} unmet ({', '.join(reasons) or 'no reason given'}): {detail}"
+
+
+# What an operator does about a form that is not presentable, by the reason
+# code the gate gives per agent (the Control Plane's credential form registry).
+FORM_REASON_HINTS = {
+    "form_not_offered": ("the installation does not offer it: the mTLS listener needs Brutor Agent "
+                         "Control started with ./docker-start.sh --with-spire --with-mtls"),
+    "binding_excludes_form": "the agent identity's credential_binding excludes it",
+    "no_trust_bundle_source": f"the identity provider has no trust bundle source ({SPIRE_BUNDLE_ENDPOINT})",
+    "trust_bundle_distrusted": "the trust domain is distrusted (Admin Console, Identity providers: Re-trust)",
+    "token_exchange_not_signing": "the tenant has no active token signing key",
+}
+
+
+def gate_form_lines(req: Optional[Dict[str, Any]]) -> List[str]:
+    """One line per agent the gate says cannot present the required level:
+    each form at that level and why it is not presentable."""
+    presentability = (req or {}).get("presentability")
+    if not isinstance(presentability, dict):
+        return []
+    at_level = set(presentability.get("forms_at_level") or [])
+    lines = []
+    for agent in presentability.get("agents_unable") or []:
+        if not isinstance(agent, dict):
+            continue
+        parts = []
+        for verdict in agent.get("form_verdicts") or []:
+            if not isinstance(verdict, dict) or verdict.get("presentable") or (at_level and verdict.get("form") not in at_level):
+                continue
+            reasons = [r for r in verdict.get("reasons") or [] if isinstance(r, str)]
+            hints = "; ".join(FORM_REASON_HINTS[r] for r in reasons if r in FORM_REASON_HINTS)
+            parts.append(f"{verdict.get('form')}: {', '.join(reasons) or 'no reason given'}"
+                         + (f" ({hints})" if hints else ""))
+        lines.append(f"{agent.get('name')}: " + ("; ".join(parts) or str(agent.get("reason") or "cannot present it")))
+    return lines
 
 # Names (the idempotency keys).
 ORG_NAME = "borealis-consumer-finance"
@@ -200,6 +341,12 @@ APPLICATIONS_MCP_NAME = "brutor-demo-applications"
 BUREAU_MCP_NAME = "brutor-demo-credit-bureau"
 SKILL_NAME = "affordability-check"
 FRAUD_CARD_NAME = "brutor-demo-fraud-screener"
+# The outcome basis (outcome basis, Phase A): the fraud screener signs its basis with a demo
+# Ed25519 key. The private seed lives only in the git-ignored, 0600 .demo.env (and so in the
+# screener's environment); the card carries the public JWK as `outcome_signing_jwks`.
+BASIS_SIGNING_ENV = "FRAUD_BASIS_SIGNING_KEY"
+BASIS_SIGNING_KID_ENV = "FRAUD_BASIS_SIGNING_KID"
+BASIS_SIGNING_KID = "fraud-demo-1"
 FRAUD_CAPABILITY = "screening.fraud_sanctions"
 SCREENING_IDENTITY = "brutor-demo-screening-worker"
 FRAUD_IDENTITY = "brutor-demo-fraud-screener"
@@ -218,31 +365,166 @@ RESPONSE_POLICY_NAME = "Drift downgrades autonomy to approval_required"
 
 # Run data scope (DESIGN.md section 5.7). Each screening run is for
 # one application and one applicant, which the agent declares in
-# X-Brutor-Run-Scope from the record it serves. `audit` records every verdict
-# and refuses nothing; switching to `enforce` in the console refuses the
-# referral check's out-of-scope read (the deliberate breach). `on_unbound`
-# deny: in enforce, a run that never says whom it is for cannot touch a record.
-# The tool names are the MCP tool names; `a2a:` is the fraud screener's card
-# name; the affordability skill takes amounts only, and the agent offers the
-# models no tools, so neither needs a rule.
+# X-Brutor-Run-Scope from the record it serves. `enforce` refuses the referral
+# check's out-of-scope read (the deliberate breach) and makes every tool below a
+# protected action, which the run identity scene needs (RUN_CONTINUITY); `audit`
+# would record every verdict and refuse nothing, and protect nothing. `on_unbound`
+# deny: a run that never says whom it is for cannot touch a record.
+# An MCP tool is named by its server and its name (`<server id>/<tool>`,
+# `mcp_target`): a rule on one server's tool never judges a tool of the same
+# name on another server. `a2a:` is the fraud screener's card name; the
+# affordability skill takes amounts only, and the agent offers the models no
+# tools, so neither needs a rule. DATA_SCOPE is what does not depend on the
+# installation; `data_scope_for` adds the MCP rules on this installation's
+# server ids.
 DATA_SCOPE: Dict[str, Any] = {
-    "mode": "audit",
+    "mode": "enforce",
     "on_unbound": "deny",
     "keys": [
         {"key": "application", "source": "declared"},
         {"key": "applicant", "source": "declared"},
     ],
-    "rules": [
-        {"tool": t, "argument": "application_id", "key": "application"}
-        for t in ("applications_get", "applications_set_recommendation",
-                  "applications_add_note", "applications_hand_off")
-    ] + [
-        {"tool": t, "argument": "applicant_id", "key": "applicant"}
-        for t in ("bureau_verify_identity", "bureau_get_report", f"a2a:{FRAUD_CARD_NAME}")
-    ],
-    "unscoped_tools": ["applications_list_pending", "applications_stats"],
+    "rules": [{"tool": f"a2a:{FRAUD_CARD_NAME}", "argument": "applicant_id", "key": "applicant"}],
+    "unscoped_tools": [],
 }
+#: The MCP tools that name a record, by the server that offers each (the
+#: `self.ids` key of its server id): `(tool, argument, key)`.
+DATA_SCOPE_MCP_RULES: Dict[str, Tuple[Tuple[str, str, str], ...]] = {
+    "applications_mcp_server_id": tuple(
+        (t, "application_id", "application")
+        for t in ("applications_get", "applications_set_recommendation",
+                  "applications_add_note", "applications_hand_off")),
+    "bureau_mcp_server_id": tuple(
+        (t, "applicant_id", "applicant") for t in ("bureau_verify_identity", "bureau_get_report")),
+}
+#: The MCP tools that read many records (lists, statistics), by server.
+DATA_SCOPE_UNSCOPED_TOOLS: Dict[str, Tuple[str, ...]] = {
+    "applications_mcp_server_id": ("applications_list_pending", "applications_stats"),
+}
+#: How many rules the demo system's data scope holds.
+DATA_SCOPE_RULE_COUNT = len(DATA_SCOPE["rules"]) + sum(len(r) for r in DATA_SCOPE_MCP_RULES.values())
 DATA_SCOPE_FIELDS = ("mode", "on_unbound", "keys", "rules", "unscoped_tools")
+
+# ENTERPRISE EDITION ONLY: runtime hooks (README, "Runtime hooks"). The
+# screening agent writes each decision letter with a tool of its own,
+# write_file(path, kind, body), and asks the gateway's Decision API before every
+# write. Provisioned only when the Control Plane serves the runtime hooks routes
+# (an Enterprise Edition stack); a Community stack answers 404 there and none of
+# this is created.
+RUNTIME_HOOKS_PREFIX = "/v1/admin/runtime-hooks"
+HOST_TOOL = "write_file"
+HOST_TOOL_ACTION = "host_tool"
+#: What the gateway knows of the tool before it sees a call: it writes, it
+#: replaces nothing it was not asked to, it stays on the agent's own disk, and
+#: what the host reports as its result is no trusted fact source. Every member
+#: the Control Plane returns is named, so a read-back compares equal: a member
+#: setup left out would come back with its default and the stored tools would
+#: never match (a write on every run, a ✗ in verify.py).
+DECLARED_HOST_TOOLS: List[Dict[str, Any]] = [
+    {"name": HOST_TOOL, "read_only": False, "destructive": False, "open_world": False,
+     "trusted_fact_source": False},
+]
+#: The mode setup.py gives the demo system: the gateway's decisions apply.
+#: `observe` (what enforce would decide, nothing blocked) is an operator's
+#: choice in the console, and a re-run keeps it.
+RUNTIME_HOOKS_MODE = "enforce"
+RUNTIME_HOOKS_MODES_KEPT = ("observe", "enforce", "required")
+#: `--require-hooks`: the demo system and the fraud screener refuse any run that
+#: does not come through hooks (an agent without hooks is refused; a delegate
+#: must join its caller's run through hooks).
+RUNTIME_HOOKS_MODE_REQUIRED = "required"
+LETTERS_ROOT = "/letters"
+LETTER_KINDS = ["approval", "decline", "referral"]
+LETTERS_PATH_POLICY_NAME = "Customer letters are written under /letters/ only"
+LETTERS_PATH_POLICY: Dict[str, Any] = {
+    "name": LETTERS_PATH_POLICY_NAME,
+    "description": "The screening agent's write_file runs in its own process; the gateway refuses every "
+                   "path that is not a plain absolute path under /letters/ before the file is written.",
+    "surface": "host_tool_input", "target": HOST_TOOL, "argument_key": "path", "analyzer": "path",
+    "severity": "deny", "enabled": True,
+    "rules": [
+        {"deny_if": "traverses_parent", "severity": "deny",
+         "message": "A letter path does not climb out of its folder with '..'."},
+        {"allow_only_if": "absolute_required", "severity": "deny",
+         "message": "A letter path is an absolute path."},
+        {"allow_only_if": "inside_root", "values": [LETTERS_ROOT], "severity": "deny",
+         "message": "Customer letters are written under /letters/ only."},
+    ],
+}
+DECLINE_LETTER_POLICY_NAME = "A decline letter needs an underwriter"
+DECLINE_LETTER_POLICY: Dict[str, Any] = {
+    "name": DECLINE_LETTER_POLICY_NAME,
+    "description": "Human oversight (Art 14) of what reaches the customer: a decline letter is held for an "
+                   "underwriter before the agent writes it; approval and referral letters are written at once.",
+    "surface": "host_tool_input", "target": HOST_TOOL, "argument_key": "*", "analyzer": "json",
+    "analyzer_config": {"schema": {"required": ["path", "kind", "body"]}},
+    "severity": "deny", "enabled": True,
+    "rules": [
+        {"deny_if": "schema_invalid", "severity": "deny",
+         "message": "write_file takes path, kind and body."},
+        {"deny_if": "field_not_in", "field": "kind", "values": LETTER_KINDS, "severity": "deny",
+         "message": "A letter is an approval, a decline or a referral."},
+        {"deny_if": "field_eq", "field": "kind", "value": "decline", "severity": "approval_required",
+         "message": "A decline letter is reviewed by an underwriter before it is written."},
+    ],
+}
+HOST_TOOL_POLICIES = (LETTERS_PATH_POLICY, DECLINE_LETTER_POLICY)
+POLICY_FIELDS = ("description", "surface", "target", "argument_key", "analyzer", "analyzer_config",
+                 "severity", "enabled", "rules")
+#: The data scope names a host tool `model:<tool>`. The letter is written in
+#: the hook session's own run, which declares no records (a Decision API
+#: context carries no X-Brutor-Run-Scope), so in `enforce` an unbound run
+#: would refuse it; which folder it may write to is the argument policy's.
+HOST_TOOL_SCOPE_NAME = f"model:{HOST_TOOL}"
+
+
+def data_scope_for(runtime_hooks: bool, ids: Dict[str, str]) -> Dict[str, Any]:
+    """The demo system's data scope: DATA_SCOPE with the MCP rules and
+    unscoped tools on this installation's server ids (`ids`, the `self.ids`
+    of setup), and on an Enterprise stack the letter tool among the unscoped
+    tools."""
+    want = copy.deepcopy(DATA_SCOPE)
+    want["rules"] = [
+        {"tool": mcp_target(ids[server], tool), "argument": argument, "key": key}
+        for server, rules in DATA_SCOPE_MCP_RULES.items() for tool, argument, key in rules
+    ] + want["rules"]
+    want["unscoped_tools"] = [
+        mcp_target(ids[server], tool)
+        for server, tools in DATA_SCOPE_UNSCOPED_TOOLS.items() for tool in tools
+    ] + want["unscoped_tools"]
+    if runtime_hooks:
+        want["unscoped_tools"] = list(want["unscoped_tools"]) + [HOST_TOOL_SCOPE_NAME]
+    return want
+
+
+def policy_body(policy: Dict[str, Any], gid: str) -> Dict[str, Any]:
+    """The create/replace body of a host-tool argument policy bound to the demo system."""
+    return dict(copy.deepcopy(policy), group_ids=[gid])
+
+
+def policy_differs(stored: Dict[str, Any], policy: Dict[str, Any], gid: str) -> bool:
+    """Whether a stored host-tool policy is not the one setup.py declares (the
+    rules compared without the nulls the Control Plane echoes), or is not
+    bound to the demo system."""
+    for key in POLICY_FIELDS:
+        have, want = stored.get(key), policy.get(key)
+        if key == "rules":
+            have = [_drop_empty(dict(r)) for r in have or [] if isinstance(r, dict)]
+            want = [_drop_empty(dict(r)) for r in want]
+        elif key == "analyzer_config":
+            have, want = _drop_empty(have or {}), _drop_empty(want or {})
+        if have != want:
+            return True
+    return gid not in (stored.get("group_ids") or [])
+
+# Run continuity of the Demo System (DESIGN.md section 5.12): every protected
+# action (a tool the enforced data scope has a rule for) must carry the run
+# handle or a verified delegation chain, from the development stage on, not only
+# once the production default applies. A call without one is refused 428
+# RUN_CONTEXT_REQUIRED; the screening agent opens each run with POST /v1/runs
+# so every step carries the handle. It is in the contract closure: written only
+# when it differs.
+RUN_CONTINUITY = "required_for_protected"
 #: How long every approval hold waits for the underwriter: a day, so a
 #: hold raised in the evening survives until the owner approves the next
 #: morning. Set once on the organisation; the AI Systems inherit it (min-wins)
@@ -273,6 +555,55 @@ UNDERWRITER_GROUP_NAME = "borealis-underwriters"
 UNDERWRITER_GROUP_DISPLAY = "Borealis Underwriters"
 SKILLS_SERVER_ID = f"system-agent-skill-server-{TENANT_ID}"
 SKILLS_CONFIG_ID = f"system-agent-skill-server-config-{TENANT_ID}"
+
+
+#: The MCP tools the screening agent is granted, by the server that offers
+#: each (the `self.ids` key of its server id). An `mcp_tool` grant names the
+#: server and the tool (`<server id>/<tool>`): a tool of the same name on
+#: another server is not granted.
+SCREENING_MCP_TOOLS: Dict[str, Tuple[str, ...]] = {
+    "applications_mcp_server_id": (
+        "applications_list_pending", "applications_get", "applications_add_note",
+        "applications_set_recommendation", "applications_hand_off"),
+    "bureau_mcp_server_id": ("bureau_verify_identity", "bureau_get_report"),
+    "skills_mcp_server_id": ("skills__list", "skills__load", "skills__run_script"),
+}
+
+
+def acs_catalog_ids(ids: Dict[str, str]) -> Dict[str, str]:
+    """The ids the customer's ACS catalog names in braces: the gateway names a tool
+    call by the id of its server, skill or agent card (its canonical action)."""
+    return {
+        APPLICATIONS_MCP_NAME: ids["applications_mcp_server_id"],
+        BUREAU_MCP_NAME: ids["bureau_mcp_server_id"],
+        SKILL_NAME: ids["skill_id"],
+        FRAUD_CARD_NAME: ids["fraud_card_id"],
+    }
+
+
+def acs_refusal(name: str, resp: Any) -> str:
+    """Why the Control Plane refused an attachment. A 409 `acs_gateway_impact_unacknowledged`
+    names the AI System's tools the catalog does not list: on gateway traffic each of them
+    would be refused (`ACS_POLICY_DENIED`), so setup stops here instead."""
+    detail = resp.get("detail") if isinstance(resp, dict) else None
+    impact = detail.get("gateway_impact") if isinstance(detail, dict) else None
+    if isinstance(impact, dict) and impact.get("refused_tools"):
+        tools = ", ".join(str(t) for t in impact["refused_tools"])
+        return (f"{name} refused: its tool catalog does not list {impact.get('refused_count')} tool(s) of the "
+                f"AI System, which the gateway would refuse: {tools}")
+    return f"{name} refused: {_short(resp, 500)}"
+
+
+def mcp_target(server_id: str, tool: str) -> str:
+    """The target of an `mcp_tool` grant or an `mcp_input` policy on `tool` of
+    the server `server_id`."""
+    return f"{server_id}/{tool}"
+
+
+def screening_mcp_grants(ids: Dict[str, str]) -> List[tuple]:
+    """The screening agent's `mcp_tool` allow grants, each on its server."""
+    return [("mcp_tool", mcp_target(ids[key], tool), "allow", None)
+            for key, tools in SCREENING_MCP_TOOLS.items() for tool in tools]
 PUT_INTO_SERVICE = "2026-09-23"
 
 INTENDED_USE = (
@@ -298,8 +629,9 @@ NOTICE_TEXT = (
     "A person reviews every credit decision before it is final."
 )
 
-# Every guardrail surface, in UI order. The create model defaults most of them
-# to True, so a partial map silently widens the config; always send the full map.
+# Every guardrail surface the Control Plane has, in its order. Its surfaces
+# map is complete or refused (422 guardrail_surfaces_incomplete, naming the
+# missing and the unknown surfaces), so the full map is always sent.
 ALL_SURFACES = (
     "chat_input", "chat_output", "embeddings_input",
     "image_gen_input", "image_gen_output",
@@ -307,7 +639,7 @@ ALL_SURFACES = (
     "audio_stt_input", "audio_stt_output",
     "video_gen_input", "video_gen_output",
     "batch_input", "batch_output", "moderation_input",
-    "mcp_input", "mcp_output", "mcp_registration",
+    "mcp_input", "mcp_output",
     "skill_input", "skill_output",
     "a2a_inbound", "a2a_outbound",
 )
@@ -364,8 +696,20 @@ EVIDENCE = [
 
 def component_version(dist: str) -> str:
     """`project.version` of brutor-demo-system/<dist>/pyproject.toml: the version
-    the agent reports (its installed metadata is built from this file)."""
+    the agent reports (its installed metadata is built from this file). The .NET
+    agent has a project file instead: its <Version>, under its <AssemblyName>."""
     path = os.path.join(SYSTEM_ROOT, dist, "pyproject.toml")
+    if not os.path.exists(path):
+        csproj = [f for f in os.listdir(os.path.join(SYSTEM_ROOT, dist)) if f.endswith(".csproj")]
+        if len(csproj) != 1:
+            raise ValueError(f"{os.path.join(SYSTEM_ROOT, dist)}: neither a pyproject.toml nor one .csproj")
+        with open(os.path.join(SYSTEM_ROOT, dist, csproj[0]), encoding="utf-8") as fh:
+            text = fh.read()
+        name = re.search(r"<AssemblyName>([^<]+)</AssemblyName>", text)
+        version = re.search(r"<Version>([^<]+)</Version>", text)
+        if not name or name.group(1) != dist or not version:
+            raise ValueError(f"{csproj[0]}: expected AssemblyName {dist!r} and a Version")
+        return version.group(1)
     with open(path, "rb") as fh:
         project = tomllib.load(fh).get("project") or {}
     if project.get("name") != dist or not project.get("version"):
@@ -381,8 +725,6 @@ FALLBACK_FRAUD_CARD = {
     "name": "Brutor Demo Fraud Screener",
     "description": "Fraud and sanctions screening for consumer loan applications.",
     "version": component_version(FRAUD_DIST),
-    "protocolVersion": "1.0",
-    "url": FRAUD_CONTAINER_URL,
     "supportedInterfaces": [{
         "url": FRAUD_CONTAINER_URL,
         "protocolBinding": "JSONRPC",
@@ -396,14 +738,28 @@ FALLBACK_FRAUD_CARD = {
         "name": FRAUD_CAPABILITY,
         "description": "Sanctions list match, velocity heuristics and a model read of the loan purpose.",
         "tags": ["fraud", "sanctions", "screening"],
-        "data_classification": ["PII"],
     }],
 }
+
+# The gateway's settings of the screener's skill, kept beside the card (the
+# card is exactly an A2A v1.0 AgentCard and carries none): its calls carry
+# PII, the classification a policy's denied classifications are judged by.
+FRAUD_SKILL_SETTINGS = {FRAUD_CAPABILITY: {"data_classification": ["PII"]}}
 
 
 # --------------------------------------------------------------------------- #
 # Output helpers
 # --------------------------------------------------------------------------- #
+def _settings_differ(stored: Any, wanted: Dict[str, Dict[str, Any]]) -> bool:
+    """Whether the stored skill settings lack what the demo sets. The Control
+    Plane answers each entry with its defaults filled in (`enabled`), so an
+    entry matches when every member the demo sets has its value."""
+    if not isinstance(stored, dict) or set(stored) != set(wanted):
+        return True
+    return any(not isinstance(stored[k], dict) or any(stored[k].get(m) != v for m, v in entry.items())
+               for k, entry in wanted.items())
+
+
 def ok(step: str, ident: Any) -> None:
     print(f"✓ {step}: {ident}")
 
@@ -510,6 +866,13 @@ def find(rows: Iterable[dict], **match: Any) -> Optional[dict]:
     return None
 
 
+def server_row(resp: Any) -> dict:
+    """An MCP server as the Control Plane answers GET and PATCH /v1/admin/mcp-servers/{id}:
+    the row under `server` ({} when the answer holds none)."""
+    row = resp.get("server") if isinstance(resp, dict) else None
+    return row if isinstance(row, dict) else {}
+
+
 def ident(resp: Any, *nested: str) -> Optional[str]:
     """The id of a create response: top-level `id` or nested under a key."""
     if not isinstance(resp, dict):
@@ -539,6 +902,125 @@ def sha256_file(path: str) -> str:
 
 def now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+# --------------------------------------------------------------------------- #
+# Proof of possession: the agents' forms, the running gateway's configuration
+# --------------------------------------------------------------------------- #
+def agent_credential(label: str) -> str:
+    """BRUTOR_CREDENTIAL of an agent's container: its proof-of-possession form
+    (`dpop`, `mtls`), or `api_key` in the development-stage walkthrough."""
+    return "api_key" if DEMO_AUTH == "api_key" else AGENT_FORMS[label]["credential"]
+
+
+def docker_lines(args: List[str]) -> List[str]:
+    """The output lines of a docker CLI command; StepError when docker cannot be asked."""
+    try:
+        done = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise StepError("preflight.docker", f"docker cannot be asked ({exc}): setup reads the running gateway's "
+                                            "configuration from its container")
+    if done.returncode != 0:
+        raise StepError("preflight.docker", f"docker {' '.join(args[:2])} failed: {done.stderr.strip()[:300]}")
+    return [line for line in done.stdout.splitlines() if line.strip()]
+
+
+def core_container() -> str:
+    """The running Core Gateway on BRUTOR_NETWORK, by its Compose service name."""
+    found = docker_lines(["ps", "--filter", f"network={BRUTOR_NETWORK}",
+                          "--filter", "label=com.docker.compose.service=core", "--format", "{{.ID}}"])
+    if not found:
+        raise StepError("preflight.gateway_container", (
+            f"no running Core Gateway (Compose service `core`) on the docker network {BRUTOR_NETWORK}: start "
+            "Brutor Agent Control with ./docker-start.sh --with-spire --with-mtls, or set BRUTOR_NETWORK"))
+    return found[0]
+
+
+def container_env(container: str, names: Iterable[str]) -> Dict[str, str]:
+    """The values of `names` in the container's environment, and nothing else:
+    the template keeps every other variable (secrets among them) inside docker."""
+    wanted = list(names)
+    test = " ".join(f'(eq (index (split . "=") 0) "{n}")' for n in wanted)
+    template = "{{range .Config.Env}}{{if or " + test + " false}}{{println .}}{{end}}{{end}}"
+    out: Dict[str, str] = {}
+    for line in docker_lines(["inspect", "--format", template, container]):
+        name, _, value = line.partition("=")
+        if name in wanted:
+            out[name] = value
+    return out
+
+
+def container_ips(name: str) -> List[str]:
+    """The addresses of a running container on BRUTOR_NETWORK ([] when it does not run)."""
+    try:
+        lines = docker_lines(["inspect", "--format",
+                              "{{range $n, $c := .NetworkSettings.Networks}}{{println $n $c.IPAddress}}{{end}}", name])
+    except StepError:
+        return []
+    return [line.split()[1] for line in lines if len(line.split()) == 2 and line.split()[0] == BRUTOR_NETWORK]
+
+
+def allow_list_admits(entries: Iterable[str], host: str, addresses: Any = lambda _host: []) -> bool:
+    """Whether BRUTOR_OUTBOUND_ALLOW_HOSTS (`entries`) admits `host`, as the
+    gateway reads it: a host name (case and a trailing dot ignored),
+    `*.domain` (the domain and every name below it), or an IP address or CIDR
+    range containing one of the host's addresses (`addresses(host)`, asked
+    only when the list has such an entry)."""
+    h = host.strip().rstrip(".").lower()
+    networks = []
+    for raw in entries:
+        entry = raw.strip().rstrip(".").lower()
+        if not entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+            continue
+        except ValueError:
+            pass
+        if entry.startswith("*."):
+            suffix = entry[2:]
+            if h == suffix or h.endswith("." + suffix):
+                return True
+        elif h == entry:
+            return True
+    if not networks:
+        return False
+    for address in addresses(host):
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if any(ip in n for n in networks):
+            return True
+    return False
+
+
+BUNDLE_ERROR_HINTS = {
+    "outbound": ("the gateway's outbound policy refused it: BRUTOR_OUTBOUND_ALLOW_HOSTS must list "
+                 "brutor-demo-spire-server"),
+    "tls": ("its certificate did not verify: it must be signed by Brutor Agent Control's installation CA "
+            "(./demo.sh spire signs it)"),
+    "connect": "the gateway cannot reach it: is the demo's SPIRE Server running (./demo.sh spire)?",
+}
+
+
+def bundle_failure_text(status: int, last: Any) -> str:
+    """Why the gateway does not serve the demo's trust bundle, from the status route's answer."""
+    if status == 503:
+        return ("the gateway could not be asked for the trust bundle's state (HTTP 503): is the Core Gateway "
+                "running and reachable from the Control Plane?")
+    if not isinstance(last, dict):
+        return f"no trust bundle state (HTTP {status}): {_short(last, 300)}"
+    lines = [f"the gateway does not serve the trust bundle of {SPIRE_TRUST_DOMAIN} within "
+             f"{BUNDLE_WAIT_SECONDS} s: state {last.get('state')}"]
+    for source in last.get("sources") or []:
+        if not isinstance(source, dict):
+            continue
+        code = str(source.get("last_error") or "")
+        hint = next((text for key, text in BUNDLE_ERROR_HINTS.items() if key in code), "")
+        lines.append(f"source {source.get('label') or source.get('id')}: {source.get('state')}"
+                     + (f", last error {code}" if code else "") + (f" ({hint})" if hint else ""))
+    return "; ".join(lines)
 
 
 def plus_days_iso(days: int) -> str:
@@ -626,6 +1108,38 @@ def implementation_declaration(dist: str) -> Dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # .demo.env
 # --------------------------------------------------------------------------- #
+def _b64url(raw: bytes) -> str:
+    import base64
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def new_basis_seed() -> str:
+    """A fresh demo Ed25519 seed (32 random bytes, base64url). Never printed."""
+    return _b64url(os.urandom(32))
+
+
+def _valid_basis_seed(seed: Any) -> bool:
+    import base64
+    if not isinstance(seed, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", seed):
+        return False
+    try:
+        return len(base64.urlsafe_b64decode(seed + "=")) == 32
+    except ValueError:
+        return False
+
+
+def basis_signing_jwk(seed: str, kid: str = BASIS_SIGNING_KID) -> Dict[str, str]:
+    """The public JWK of the seed's Ed25519 key, as the card's `outcome_signing_jwks` wants it
+    (exactly kty, crv, kid, x, optional alg and use: no private member)."""
+    import base64
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.from_private_bytes(base64.urlsafe_b64decode(seed + "="))
+    public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return {"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": _b64url(public), "alg": "EdDSA", "use": "sig"}
+
+
 def read_demo_env() -> Dict[str, str]:
     out: Dict[str, str] = {}
     if not os.path.exists(DEMO_ENV_FILE):
@@ -665,6 +1179,10 @@ def _capability_row(tool: str) -> Dict[str, Any]:
 
 
 class Provisioner:
+    # Set from the command line (main); the defaults are the plain run.
+    enforce_consumption = False
+    require_hooks = False
+
     def __init__(self, residency: bool, skip_lifecycle: bool, portal_approver: bool = False):
         self.cp = Client(CP_URL)
         self.raw = Client(GW_URL, timeout=15)   # unauthenticated reads (health, well-known)
@@ -674,6 +1192,8 @@ class Provisioner:
         self.env = read_demo_env()
         self.ids: Dict[str, Any] = {}
         self.containers_up = {"applications": False, "bureau": False, "fraud": False}
+        # Enterprise Edition runtime hooks: decided in preflight.
+        self.runtime_hooks = False
 
     # -- helpers ------------------------------------------------------------
     def step(self, name: str) -> None:
@@ -712,10 +1232,13 @@ class Provisioner:
             warn("preflight.evidence_keys",
                  "no active evidence signing key: evidence sealing is off. Brutor Agent Control "
                  "needs BRUTOR_EVIDENCE_SIGNING_KEY in its .env (the download has it; "
-                 "./start.sh generates it for a clone).")
+                 "./docker-start.sh generates it for a clone).")
 
         if self.portal_approver:
             self.require_portal()
+        self.runtime_hooks = self.detect_runtime_hooks()
+
+        self.outbound_preflight()
 
         for label, url in (("applications", APPLICATIONS_HOST_URL),
                            ("bureau", BUREAU_HOST_URL),
@@ -751,6 +1274,23 @@ class Provisioner:
                             "Edition. Run without --portal-approver: held decisions are then decided in the "
                             "Admin Console (Mission Control -> Approvals) or with ./demo.sh approve")
         ok("preflight.portal", f"the gateway serves the User Portal API (HTTP {status} on an empty sign-in)")
+
+    def detect_runtime_hooks(self) -> bool:
+        """Whether the Control Plane serves the runtime hooks routes, which only
+        the Enterprise Edition does: 200 there is an Enterprise stack, 404 a
+        Community one. Anything else (no licence, no permission) stops setup:
+        an Enterprise stack that refuses is not read as a Community one."""
+        self.step("preflight.runtime_hooks")
+        status, _ = self.cp.get(f"{RUNTIME_HOOKS_PREFIX}/argument-policies", tolerate=range(400, 600))
+        if status == 404:
+            ok("preflight.runtime_hooks", "not served (Community Edition): the letter tool is not set up")
+            return False
+        if status != 200:
+            raise StepError("preflight.runtime_hooks",
+                            f"{CP_URL}{RUNTIME_HOOKS_PREFIX} answered HTTP {status}: the Enterprise Edition's "
+                            "runtime hooks need a valid licence and the runtime_hooks:manage permission")
+        ok("preflight.runtime_hooks", "served (Enterprise Edition): the letter tool is set up in step 11e")
+        return True
 
     # -- 2. models ----------------------------------------------------------
     def models(self) -> None:
@@ -1028,15 +1568,19 @@ class Provisioner:
             self.ids[f"{label}_server_config_id"] = cfg
             self._discover_and_enable(label, sid, cfg, gid)
 
-        # Skills system server: bind its config to the demo system.
+        self.bind_skills_server(gid)
+
+    def bind_skills_server(self, gid: str) -> None:
+        """Bind the Agent Skills system server's config to the demo system. MCP
+        servers are denied by default: without this binding the agent reaches
+        no skill, so a missing config stops the setup."""
         self.step("mcp.skills")
         status, _ = self.cp.post(f"/v1/admin/resource-groups/{gid}/server-configs",
                                  {"server_config_id": SKILLS_CONFIG_ID}, tolerate=(400, 404, 409))
         if status == 404:
-            warn("mcp.skills", f"{SKILLS_CONFIG_ID} not found; the skill step will still publish but the "
-                               "agent cannot reach skills__run_script")
-        else:
-            ok("mcp.skills", f"{SKILLS_SERVER_ID} config bound to demo system")
+            raise StepError("mcp.skills", f"{SKILLS_CONFIG_ID} not found: the installation seeds it for every "
+                                          "tenant; without it the agent cannot reach skills__run_script")
+        ok("mcp.skills", f"{SKILLS_SERVER_ID} config bound to demo system")
         self.ids["skills_mcp_server_id"] = SKILLS_SERVER_ID
 
     def _ensure_region(self, label: str, sid: str) -> None:
@@ -1107,7 +1651,7 @@ class Provisioner:
             ok(f"mcp.{label}.capabilities", f"{len(tools)} tool(s) enabled: {', '.join(tools)}")
 
     def _discover(self, label: str, sid: str) -> List[str]:
-        status, resp = self.cp.post(f"/v1/admin/mcp-servers/{sid}/discover-capabilities", {},
+        status, resp = self.cp.post(f"/v1/admin/mcp-servers/{sid}/discover-capabilities", None,
                                     tolerate=(400, 404, 409, 422, 500, 502, 503, 504))
         if status >= 400:
             warn(f"mcp.{label}.discover", f"HTTP {status}: {_short(resp, 200)}")
@@ -1132,23 +1676,20 @@ class Provisioner:
         section("7. Skill")
         self.step("skill")
         gid = self.ids["demo_group_id"]
-        skill_md = _read(os.path.join(SKILL_DIR, "SKILL.md"))
+        create_body = skill_files.create_payload(_read(os.path.join(SKILL_DIR, "SKILL.md")),
+                                                 _read(os.path.join(SKILL_DIR, "brutor.skill.yaml")))
         script = _read(os.path.join(SKILL_DIR, "scripts", "affordability.py"))
         policy = _read(os.path.join(SKILL_DIR, "references", "policy.md"))
 
+        if create_body["name"] != SKILL_NAME:
+            raise StepError("skill", f"SKILL.md names {create_body['name']!r}, setup expects {SKILL_NAME!r}")
         _, resp = self.cp.get("/v1/admin/agent-skills", tolerate=(404,))
         existing = find(listing(resp, "skills"), name=SKILL_NAME)
         if existing:
             sid = existing["id"]
             ok("skill", f"{SKILL_NAME} ({sid})")
         else:
-            status, resp = self.cp.post("/v1/admin/agent-skills", {
-                "name": SKILL_NAME,
-                "description": "Deterministic affordability assessment for a consumer loan application "
-                               "(annuity installment, DTI, disposable income; comfortable / tight / unaffordable).",
-                "skill_md_content": skill_md,
-                "version": "1.0.0",
-            }, tolerate=(409,))
+            status, resp = self.cp.post("/v1/admin/agent-skills", create_body, tolerate=(409,))
             sid = ident(resp, "skill")
             if not sid:
                 _, again = self.cp.get("/v1/admin/agent-skills", tolerate=(404,))
@@ -1158,34 +1699,109 @@ class Provisioner:
             ok("skill", f"{SKILL_NAME} ({sid}) created")
         self.ids["skill_id"] = sid
 
-        status, _ = self.cp.post(f"/v1/admin/agent-skills/{sid}/scripts", {
-            "filename": "affordability.py", "language": "python", "execution_mode": "sandbox",
-            "description": "Borealis affordability policy (stdlib only).", "script_content": script,
-        }, tolerate=(400, 409))
-        ok("skill.script", f"affordability.py ({'already attached' if status in (400, 409) else 'attached'})")
+        base = f"/v1/admin/agent-skills/{sid}"
 
-        status, _ = self.cp.post(f"/v1/admin/agent-skills/{sid}/resources", {
-            "filename": "policy.md", "resource_type": "reference", "content": policy,
-            "mime_type": "text/markdown",
-        }, tolerate=(400, 409))
-        ok("skill.resource", f"policy.md ({'already attached' if status in (400, 409) else 'attached'})")
+        def has_file(listing_key: str, filename: str):
+            return lambda: bool(find(listing(self.cp.get(f"{base}/{listing_key}")[1], listing_key),
+                                     filename=filename))
 
-        status, resp = self.cp.post(f"/v1/admin/agent-skills/{sid}/validate", {}, tolerate=(400, 409, 422))
-        errors = resp.get("errors") if isinstance(resp, dict) else None
-        if errors:
-            raise StepError("skill.validate", f"validation errors: {errors}")
-        ok("skill.validate", "valid" if status < 400 else f"HTTP {status} (already validated)")
+        def state() -> dict:
+            return (self.cp.get(base)[1] or {}).get("skill") or {}
 
-        status, _ = self.cp.post(f"/v1/admin/agent-skills/{sid}/publish", {}, tolerate=(400, 409, 422))
-        ok("skill.publish", "published" if status < 400 else "already published")
+        # The Control Plane answers 400 for a script/resource filename the skill already
+        # holds and 409 for a skill whose version is fixed (published); the same 409 is
+        # the answer to publishing a skill that is already published. Anything else is
+        # a refusal. A tolerated answer counts only when the skill read back holds the
+        # state the step is after.
+        self._tolerated_then_verified(
+            "skill.script", "POST", f"{base}/scripts", {
+                "filename": "affordability.py", "language": "python", "execution_mode": "sandbox",
+                "description": "Borealis affordability policy (stdlib only).", "script_content": script,
+            }, (400, 409), has_file("scripts", "affordability.py"), "script affordability.py attached")
+        self._tolerated_then_verified(
+            "skill.resource", "POST", f"{base}/resources", {
+                "filename": "policy.md", "resource_type": "reference", "content": policy,
+                "mime_type": "text/markdown",
+            }, (400, 409), has_file("resources", "policy.md"), "resource policy.md attached")
 
-        self.cp.post(f"/v1/admin/agent-skills/{sid}/groups", {"group_ids": [gid]}, tolerate=(400, 409, 422))
+        # Validation answers 200 with {"valid", "errors"} whether or not the skill is valid.
+        _, resp = self.cp.post(f"{base}/validate", {})
+        if not isinstance(resp, dict) or resp.get("valid") is not True:
+            errors = resp.get("errors") if isinstance(resp, dict) else resp
+            raise StepError("skill.validate", f"validation errors: {_short(errors)}")
+        ok("skill.validate", "valid")
+
+        self._tolerated_then_verified(
+            "skill.publish", "POST", f"{base}/publish", {}, (409,),
+            lambda: state().get("status") == "published", "skill status is published")
+
+        # Assigning to groups merges and answers 200 again for a group already held.
+        self.cp.post(f"{base}/groups", {"group_ids": [gid]})
+        if gid not in (state().get("group_ids") or []):
+            raise StepError("skill.groups", f"{SKILL_NAME} is not attached to {DEMO_SYSTEM_NAME} after the assignment")
         ok("skill.groups", f"{SKILL_NAME} -> {DEMO_SYSTEM_NAME}")
 
+        self._record_published_content(base, {"affordability.py": script, "policy.md": policy})
+
+    def _record_published_content(self, base: str, uploaded: Dict[str, str]) -> None:
+        """The published version holds exactly the files this step uploads ({file name:
+        text}), by their SHA-256 in its content manifest, and its content hash is the
+        manifest's: then that hash is recorded (.demo.env SKILL_CONTENT_HASH) for verify.py.
+        A re-run whose writes were all tolerated (409, 400) lands here too, so a published
+        version with other content fails the step instead of passing as "already there"."""
+        self.step("skill.content")
+        _, resp = self.cp.get(base, params={"include_content": "true"})
+        skill = resp.get("skill") if isinstance(resp, dict) and isinstance(resp.get("skill"), dict) else {}
+        text, content_hash = skill.get("content_manifest"), skill.get("content_hash")
+        if skill.get("status") != "published" or not isinstance(text, str) or not content_hash:
+            raise StepError("skill.content", f"{SKILL_NAME} is {skill.get('status')} with no content manifest")
+        if hashlib.sha256(text.encode("utf-8")).hexdigest() != content_hash:
+            raise StepError("skill.content", f"{SKILL_NAME}'s content hash is not the SHA-256 of its manifest")
+        want = {name: hashlib.sha256(body.encode("utf-8")).hexdigest() for name, body in uploaded.items()}
+        have = skill_files.manifest_files(text)
+        differ = sorted(name for name in set(want) | set(have) if want.get(name) != have.get(name))
+        if differ:
+            raise StepError("skill.content", f"the published {SKILL_NAME} {skill.get('version')} does not hold the "
+                                             f"files setup uploads ({', '.join(differ)} differ): publish a new version")
+        self.env["SKILL_ID"] = skill.get("id") or base.rsplit("/", 1)[-1]
+        self.env["SKILL_CONTENT_HASH"] = content_hash
+        ok("skill.content", f"published with the uploaded files, content hash {content_hash[:16]}...")
+
+    def _tolerated_then_verified(self, step: str, method: str, path: str, body: Any,
+                                 tolerate: Tuple[int, ...], present, what: str) -> None:
+        """Make a call whose "already there" answer is a refusal status. A status in
+        `tolerate` passes only when `present()` (a re-read of the skill) finds the
+        state; otherwise the step fails naming the status and the refusal's code or
+        message. A status outside `tolerate` raises as any other call does."""
+        status, resp = self.cp.request(method, path, body=body, tolerate=tolerate)
+        if status < 400:
+            ok(step, what)
+            return
+        if not present():
+            detail = resp.get("detail", resp) if isinstance(resp, dict) else resp
+            if isinstance(detail, dict):
+                detail = f"{detail.get('code', '')} {detail.get('message', '')}".strip()
+            raise StepError(step, f"{method} {path} -> HTTP {status} and {what} is not the skill's "
+                                  f"state: {_short(detail)}")
+        ok(step, f"{what} (already, HTTP {status})")
+
     # -- 8. agent card ------------------------------------------------------
+    def ensure_basis_signing_key(self) -> str:
+        """The fraud screener's demo basis-signing seed: the one in .demo.env, else a fresh
+        one (a malformed value is replaced). Kept in self.env so write_env persists it in the
+        git-ignored 0600 .demo.env; never printed."""
+        seed = self.env.get(BASIS_SIGNING_ENV)
+        if not _valid_basis_seed(seed):
+            seed = new_basis_seed()
+            self.env[BASIS_SIGNING_ENV] = seed
+        return seed
+
     def agent_card(self) -> None:
         section("8. Agent card")
         self.step("agent_card")
+        # The public half of the screener's basis-signing key: the gateway verifies the
+        # basis signature against the card's key set, selected by kid.
+        jwks = {"keys": [basis_signing_jwk(self.ensure_basis_signing_key())]}
         gid = self.ids["demo_group_id"]
         card_json = None
         try:
@@ -1216,6 +1832,10 @@ class Provisioner:
                 delta["card_json"] = card_json
             if detail.get("version") != version:
                 delta["version"] = version
+            if detail.get("outcome_signing_jwks") != jwks:
+                delta["outcome_signing_jwks"] = jwks
+            if _settings_differ(detail.get("skill_settings"), FRAUD_SKILL_SETTINGS):
+                delta["skill_settings"] = FRAUD_SKILL_SETTINGS
             if delta:
                 self.cp.patch(f"/v1/admin/agent-cards/{cid}", delta, tolerate=(400, 409, 422))
                 ok("agent_card", f"{FRAUD_CARD_NAME} ({cid}) refreshed {sorted(delta)}, version {version}")
@@ -1225,7 +1845,8 @@ class Provisioner:
             status, resp = self.cp.post("/v1/admin/agent-cards", {
                 "name": FRAUD_CARD_NAME, "version": version,
                 "description": "Fraud & Sanctions Screener: the A2A peer the demo system delegates to.",
-                "card_json": card_json, "enabled": True,
+                "card_json": card_json, "enabled": True, "outcome_signing_jwks": jwks,
+                "skill_settings": FRAUD_SKILL_SETTINGS,
             }, tolerate=(409,))
             cid = ident(resp, "card")
             if not cid:
@@ -1321,18 +1942,139 @@ class Provisioner:
                 raise StepError(step, f"the Control Plane did not keep the catalogue: {_short(resp, 300)}")
             ok(step, f"declared {', '.join(ids)}")
 
+        # The delegate scores its served outcomes' basis conformance into its health.
+        step = "outcomes.basis_health"
+        self.step(step)
+        fraud_gid = self.ids["fraud_group_id"]
+        _, group = self.cp.get(f"/v1/admin/resource-groups/{fraud_gid}")
+        if isinstance(group, dict) and group.get("delegate_basis_health") is True:
+            ok(step, "delegate_basis_health already on for the fraud screener")
+        else:
+            self.cp.patch(f"/v1/admin/resource-groups/{fraud_gid}", {"delegate_basis_health": True})
+            ok(step, "delegate_basis_health on for the fraud screener (served basis deviations count in its health)")
+
+    # -- 9d. declared tool prices -------------------------------------------
+    def tool_prices(self) -> None:
+        """The cost scene: the tenant's euro exchange rate, then the credit
+        bureau's per-call prices (`tool_pricing`) and the fraud screener's task
+        price (`task_pricing`), all declared in EUR through the Control Plane and
+        charged in US dollars at that rate. Written only when different, so an
+        unchanged re-run does not drift the contract (step 14 captures them)."""
+        section("9d. Declared tool prices (EUR)")
+        self.step("prices.rate")
+        _, rates = self.cp.get("/v1/admin/currency-rates")
+        if tool_prices.rate_is_declared(rates):
+            ok("prices.rate", f"1 {tool_prices.CURRENCY} = {tool_prices.EUR_USD_RATE} USD already in effect")
+        else:
+            self.cp.put(f"/v1/admin/currency-rates/{tool_prices.CURRENCY}", tool_prices.rate_body())
+            ok("prices.rate", f"1 {tool_prices.CURRENCY} = {tool_prices.EUR_USD_RATE} USD")
+        for step, path, field, want, view in (
+            ("prices.bureau", f"/v1/admin/mcp-servers/{self.ids['bureau_mcp_server_id']}", "tool_pricing",
+             tool_prices.mcp_tool_pricing(), "bureau_get_report, bureau_verify_identity"),
+            ("prices.fraud", f"/v1/admin/agent-cards/{self.ids['fraud_card_id']}", "task_pricing",
+             tool_prices.task_pricing(FRAUD_CAPABILITY), FRAUD_CAPABILITY),
+        ):
+            self.step(step)
+            # An MCP server answers under `server`, an agent card is the answer itself.
+            row = server_row if "/mcp-servers/" in path else (lambda r: r if isinstance(r, dict) else {})
+            _, have = self.cp.get(path, tolerate=(404,))
+            if tool_prices.contains(row(have).get(field), want):
+                ok(step, f"{view}: unchanged")
+                continue
+            _, resp = self.cp.patch(path, {field: want})
+            if not tool_prices.contains(row(resp).get(field), want):
+                raise StepError(step, f"the Control Plane did not keep the {field}: {_short(resp, 300)}")
+            ok(step, f"{view}: declared in {tool_prices.CURRENCY}")
+
+    # -- 9e. the run policy: a credit report needs a KYC pass ---------------
+    def run_policies(self) -> None:
+        """The run-policy scene: the credit bureau is a trusted fact source, an
+        extractor reads its KYC result, and the rule "a credit report requires a
+        KYC pass for the same applicant, in this run" is created in `audit`, its
+        hit shown, then switched to `enforce` (the order the docs recommend).
+        Written only when different, so an unchanged re-run changes nothing."""
+        section("9e. Run policy: credit report requires KYC")
+        gid = self.ids["demo_group_id"]
+        base = f"/v1/admin/ai-systems/{gid}"
+        server = f"/v1/admin/mcp-servers/{self.ids['bureau_mcp_server_id']}"
+
+        self.step("run_policy.trusted")
+        _, have = self.cp.get(server, tolerate=(404,))
+        if server_row(have).get("trusted_fact_source") is True:
+            ok("run_policy.trusted", f"{BUREAU_MCP_NAME} is a trusted fact source: unchanged")
+        else:
+            _, resp = self.cp.patch(server, {"trusted_fact_source": True})
+            if server_row(resp).get("trusted_fact_source") is not True:
+                raise StepError("run_policy.trusted", f"the Control Plane did not keep trusted_fact_source: {_short(resp, 300)}")
+            ok("run_policy.trusted", f"{BUREAU_MCP_NAME} is a trusted fact source (its results may carry facts)")
+
+        self.step("run_policy.extractor")
+        _, listed = self.cp.get(f"{base}/fact-extractors")
+        want = rps.extractor_body()
+        row = find(listing(listed, "extractors"), action=want["action"], phase=want["phase"])
+        if row and rps.extractor_declared(row):
+            ok("run_policy.extractor", f"{want['action']}: unchanged")
+        elif row:
+            self.cp.put(f"{base}/fact-extractors/{row['id']}", want)
+            ok("run_policy.extractor", f"{want['action']}: put back")
+        else:
+            self.cp.post(f"{base}/fact-extractors", want)
+            ok("run_policy.extractor", f"{want['action']}: verified, applicant_id (sensitive), checked_at")
+
+        self.step("run_policy.rule")
+        _, listed = self.cp.get(f"{base}/run-policies")
+        row = find(listing(listed, "policies"), id=rps.POLICY_ID)
+        path = f"{base}/run-policies/{rps.POLICY_ID}"
+        if row and rps.policy_declared(row, "enforce"):
+            ok("run_policy.rule", f"{rps.POLICY_ID}: enforce, unchanged")
+            return
+        if not row:
+            self.cp.post(f"{base}/run-policies", rps.policy_body("audit"))
+            ok("run_policy.rule", f"{rps.POLICY_ID} created in audit mode")
+            audit_first = True
+        else:
+            audit_first = rps.policy_declared(row, "audit")
+        if audit_first:
+            if self.show_audit_hit():
+                ok("run_policy.audit", "a credit report without KYC was let through and recorded as an audit hit")
+            else:
+                warn("run_policy.audit", "the audit hit was not shown (the screening agent is not running yet): "
+                                         "run `python verify.py --run-policy-audit` after `docker compose --profile agent up -d`")
+        self.cp.put(path, rps.policy_body("enforce"))
+        ok("run_policy.rule", f"{rps.POLICY_ID}: switched to enforce")
+
+    def show_audit_hit(self) -> bool:
+        """Run the skip-KYC scene in the screening agent's container while the rule
+        is in audit mode and read the hit from the rule's counts. False when the
+        agent could not run it (setup runs before the agent has its environment)."""
+        import verify  # lazily: verify.py imports this module
+
+        doc, _error = verify.run_probe("screening-agent", "screening_agent.run_policy_probe", ("agent",),
+                                       args=("--scene", "skip_kyc"))
+        if not doc or doc.get("error") or not all(ok_ for _, _, ok_ in rps.judge_audit_calls(doc)):
+            return False
+        _, listed = self.cp.get(f"/v1/admin/ai-systems/{self.ids['demo_group_id']}/run-policies")
+        row = find(listing(listed, "policies"), id=rps.POLICY_ID) or {}
+        return ((row.get("hits_7d") or {}).get("audit") or 0) >= 1
+
     # -- 9. identities and keys --------------------------------------------
     def workload_idp(self) -> str:
         """The demo's SPIRE as the tenant's workload identity provider: an OIDC
-        IdP whose issuer is the SPIRE OIDC Discovery Provider and whose only
-        workload audience is `brutor`. Converged on every run (issuer is the
-        idempotency key)."""
+        IdP with the SPIFFE preset (workload kind `spiffe`, the trust domain
+        borealis.example), whose issuer is SPIRE's `jwt_issuer` and whose only
+        workload audience is `brutor`, with no JWKS URI and no discovery
+        document: its one key authority is the trust bundle of its source
+        (trust_bundle_source), for JWT-SVIDs and X.509-SVIDs alike. Converged
+        on every run (issuer is the idempotency key): an IdP of an earlier run
+        that still names a JWKS URI loses it before its source is added."""
         step = "workload_idp"
         self.step(step)
         want = {
             "type": "spiffe",
-            "jwks_uri": SPIRE_JWKS_URI,
-            "well_known_url": f"{SPIRE_OIDC_ISSUER}/.well-known/openid-configuration",
+            "workload_kind": "spiffe",
+            "spiffe_trust_domain": SPIRE_TRUST_DOMAIN,
+            "jwks_uri": None,
+            "well_known_url": None,
             "workload_audiences": [WORKLOAD_AUDIENCE],
             "enabled": True,
         }
@@ -1341,8 +2083,9 @@ class Provisioner:
         if not existing:
             status, resp = self.cp.post("/v1/admin/idps", {
                 "name": WORKLOAD_IDP_NAME, "issuer": SPIRE_OIDC_ISSUER, "protocol": "oidc",
-                "description": (f"SPIFFE trust domain {SPIRE_TRUST_DOMAIN}: JWT-SVIDs of the demo's agents, "
-                                "issued by the demo's SPIRE Server after workload attestation."),
+                "description": (f"SPIFFE trust domain {SPIRE_TRUST_DOMAIN}: JWT-SVIDs and X.509-SVIDs of the demo's "
+                                "agents, issued by the demo's SPIRE Server after workload attestation, verified "
+                                "against the bundle of its bundle endpoint."),
                 "supports_pkce": False, "supports_refresh_tokens": False,
                 "grant_types_supported": [], "response_types_supported": [],
                 **want,
@@ -1363,20 +2106,100 @@ class Provisioner:
             ok(step, f"{WORKLOAD_IDP_NAME} ({iid}): issuer {SPIRE_OIDC_ISSUER}, audience {WORKLOAD_AUDIENCE}")
         return iid
 
+    def trust_bundle_source(self, iid: str) -> str:
+        """The IdP's one trust bundle source: the demo SPIRE Server's bundle
+        endpoint (`https_web`: verified under Web PKI, which for the gateway is
+        its installation CA, the CA that signs the endpoint's certificate),
+        added through the sources route, the grace left at its default. The
+        gateway fetches it, refreshes it at SPIRE's refresh hint and follows
+        every rotation of SPIRE's CA: no PEM is copied anywhere."""
+        step = "workload_idp.bundle_source"
+        self.step(step)
+        path = f"/v1/admin/idps/{iid}/trust-bundle-sources"
+        _, resp = self.cp.get(path)
+        existing = find(listing(resp, "items"), url=SPIRE_BUNDLE_ENDPOINT)
+        if existing and existing.get("kind") == "https_web":
+            ok(step, f"{SPIRE_BUNDLE_ENDPOINT} (https_web, {existing.get('id')})")
+            return existing["id"]
+        if existing:
+            raise StepError(step, f"the IdP has a trust bundle source at {SPIRE_BUNDLE_ENDPOINT} of kind "
+                                  f"{existing.get('kind')}, not https_web: remove it in the Admin Console "
+                                  "(Identity providers) and run setup again")
+        status, resp = self.cp.post(path, {"kind": "https_web", "label": BUNDLE_SOURCE_LABEL,
+                                           "url": SPIRE_BUNDLE_ENDPOINT}, tolerate=(409, 422))
+        if status >= 400:
+            raise StepError(step, f"the source was refused (HTTP {status}): {_short(resp, 300)}")
+        sid = ident(resp, "source")
+        if not sid:
+            raise StepError(step, f"no source id in the response (HTTP {status}): {_short(resp, 300)}")
+        ok(step, f"{SPIRE_BUNDLE_ENDPOINT} added (https_web, {sid})")
+        return sid
+
+    def wait_for_bundle(self, iid: str, sleep: Any = time.sleep, clock: Any = time.monotonic) -> Dict[str, Any]:
+        """Wait until the gateway serves the demo's trust bundle (`state: ok`):
+        before that, it verifies no JWT-SVID and no X.509-SVID of the trust
+        domain. A source that keeps failing stops setup with its error code."""
+        step = "workload_idp.bundle_status"
+        self.step(step)
+        deadline = clock() + BUNDLE_WAIT_SECONDS
+        last: Any = None
+        while True:
+            status, last = self.cp.get(f"/v1/admin/idps/{iid}/trust-bundle-status", tolerate=(422, 503))
+            if status == 200 and isinstance(last, dict) and last.get("state") == "ok":
+                authorities = last.get("authorities") or []
+                jwt_authorities = last.get("jwt_authorities") or []
+                ok(step, f"ok on replica {last.get('replica_id')}: {len(authorities)} X.509 and "
+                         f"{len(jwt_authorities)} JWT authority(ies), grace {last.get('grace_s')} s")
+                return last
+            if clock() >= deadline:
+                break
+            sleep(2)
+        raise StepError(step, bundle_failure_text(status, last))
+
+    def outbound_preflight(self) -> None:
+        """The gateway reaches the demo's services on the docker network, which
+        it refuses unless BRUTOR_OUTBOUND_ALLOW_HOSTS admits them: the trust
+        bundle endpoint above all (without it no agent of the demo
+        authenticates), the MCP servers and the fraud screener's A2A endpoint.
+        Read from the running gateway's own configuration; checked before
+        anything is created. Also reads the gateway's public URL, the base of
+        the URL in every DPoP proof the screening agent signs."""
+        step = "preflight.outbound"
+        self.step(step)
+        core = core_container()
+        env = container_env(core, ("BRUTOR_OUTBOUND_ALLOW_HOSTS", "BRUTOR_GATEWAY_PUBLIC_URL"))
+        entries = [e.strip() for e in (env.get("BRUTOR_OUTBOUND_ALLOW_HOSTS") or "").split(",") if e.strip()]
+        missing = [h for h in CORE_OUTBOUND_HOSTS if not allow_list_admits(entries, h, lambda n: container_ips(n))]
+        if missing:
+            want = ",".join(dict.fromkeys(["witness", *CORE_OUTBOUND_HOSTS]))
+            raise StepError(step, (
+                f"the gateway's BRUTOR_OUTBOUND_ALLOW_HOSTS does not admit {', '.join(missing)}: it refuses "
+                "private addresses (the docker network) it does not list, so the demo's trust bundle"
+                f"{'' if 'brutor-demo-spire-server' in missing else ' is fine but its services'} cannot be reached. "
+                f"Set BRUTOR_OUTBOUND_ALLOW_HOSTS={want} in the .env of Brutor Agent Control and start it "
+                "again (./docker-start.sh --with-spire --with-mtls)"))
+        ok(step, f"the gateway admits {', '.join(CORE_OUTBOUND_HOSTS)}")
+        public = (os.environ.get("BRUTOR_GATEWAY_PUBLIC_URL") or env.get("BRUTOR_GATEWAY_PUBLIC_URL") or "").strip()
+        if not public:
+            raise StepError("preflight.public_url", (
+                "the gateway sets no BRUTOR_GATEWAY_PUBLIC_URL, the URL every DPoP proof names: set it in the "
+                ".env of Brutor Agent Control (the package sets it), or in this directory's .env to the value "
+                "the gateway uses"))
+        self.ids["gateway_public_url"] = public.rstrip("/")
+        ok("preflight.public_url", f"DPoP proofs name {self.ids['gateway_public_url']}")
+
     def identities_and_keys(self) -> None:
-        section("9. Workload identity, agent identities, grants and API keys")
+        section("9. Workload identity, agent identities, grants and credentials")
         self.ids["workload_idp_id"] = self.workload_idp()
+        self.ids["bundle_source_id"] = self.trust_bundle_source(self.ids["workload_idp_id"])
+        self.wait_for_bundle(self.ids["workload_idp_id"])
         demo_gid = self.ids["demo_group_id"]
         fraud_gid = self.ids["fraud_group_id"]
         card_id = self.ids["fraud_card_id"]
         rate = {"rate": {"max": 300, "window": "hour"}}
 
         screening_grants = [("llm_call", "*", "allow", rate)]
-        screening_grants += [("mcp_tool", t, "allow", None) for t in (
-            "applications_list_pending", "applications_get", "applications_add_note",
-            "applications_set_recommendation", "applications_hand_off",
-            "bureau_verify_identity", "bureau_get_report",
-            "skills__list", "skills__load", "skills__run_script")]
+        screening_grants += screening_mcp_grants(self.ids)
         screening_grants.append(("a2a_call", card_id, "allow", {"max_delegation_depth": 2}))
         # Running a skill is authorized twice: the MCP surface checks the
         # `mcp_tool` grants above (skills__run_script), and the skill
@@ -1397,16 +2220,72 @@ class Provisioner:
                                     "Financial Crime", fraud_gid, fraud_grants, FRAUD_DIST,
                                     FRAUD_SPIFFE_ID)
         self.ids["fraud_agent_id"] = fid
+        self.card_serving_identity(card_id, fid)
+        self.ids["screening_api_key"] = self.agent_credential_setup(
+            "screening", demo_gid, SCREENING_KEY_NAME, aid, "BRUTOR_API_KEY")
+        self.ids["fraud_api_key"] = self.agent_credential_setup(
+            "fraud", fraud_gid, FRAUD_KEY_NAME, fid, "FRAUD_BRUTOR_API_KEY")
 
-        # The development-stage credentials: an API key per agent, bound to its
-        # identity. The agents present their JWT-SVIDs; the keys serve the
-        # development-stage walkthrough (BRUTOR_CREDENTIAL=api_key) and the
-        # copied-key demonstration (copied_key.py), where an AI System in
-        # production refuses them.
-        self.ids["screening_api_key"] = self._ensure_key(
-            "screening", demo_gid, SCREENING_KEY_NAME, aid, self.env.get("BRUTOR_API_KEY"))
-        self.ids["fraud_api_key"] = self._ensure_key(
-            "fraud", fraud_gid, FRAUD_KEY_NAME, fid, self.env.get("FRAUD_BRUTOR_API_KEY"))
+    def agent_credential_setup(self, label: str, gid: str, key_name: str, aid: str, env_name: str) -> str:
+        """What the agent authenticates with; returns its API key, or "" when it has none.
+
+        A key never authenticates an agent bound to `pop` or `mtls`: the
+        Control Plane binds no key to such an agent (409
+        credential_binding_refuses_api_key), binds no such agent while a live
+        key is bound to it (409, api_key_ids), and the gateway refuses the key
+        on every request (403 CREDENTIAL_BINDING_REQUIRED). With workload
+        identity (the default) the agent therefore gets no key: the keys an
+        API-key walkthrough left are revoked, then the identity is bound to
+        its form. The walkthrough (BRUTOR_DEMO_AUTH=api_key) binds the
+        identity to `any` first, the binding a key authenticates under, then
+        mints (or keeps) the key."""
+        if DEMO_AUTH == "api_key":
+            self._converge_binding(label, aid, CREDENTIAL_BINDING_ANY)
+            return self._ensure_key(label, gid, key_name, aid, self.env.get(env_name))
+        self._retire_keys(label, gid, key_name, aid)
+        self._converge_binding(label, aid, AGENT_FORMS[label]["binding"])
+        return ""
+
+    def _retire_keys(self, label: str, gid: str, key_name: str, aid: str) -> None:
+        """Revoke the keys setup minted for the agent in an API-key walkthrough
+        (its key name, or a replacement named after it, bound to the agent):
+        a binding to `pop` or `mtls` is refused while they are live. A key
+        setup did not mint is never revoked here; the binding names it."""
+        step = f"api_key.{label}"
+        self.step(step)
+        _, resp = self.cp.get(f"/v1/admin/resource-groups/{gid}/api-keys")
+        mine = [k for k in listing(resp, "keys", "api_keys")
+                if k.get("agent_id") == aid and not k.get("revoked")
+                and (k.get("name") == key_name or str(k.get("name", "")).startswith(f"{key_name}-"))]
+        for key in mine:
+            self.cp.post(f"/v1/admin/resource-groups/api-keys/{key['id']}/revoke",
+                         {"reason": f"{AGENT_FORMS[label]['binding']} binding: the agent authenticates with "
+                                    "proof of possession, never with an API key"})
+        ok(step, f"none: the identity is bound to {AGENT_FORMS[label]['binding']}, which no key authenticates"
+                 + (f" (revoked {', '.join(k['name'] for k in mine)})" if mine else ""))
+
+    def card_serving_identity(self, card_id: str, agent_id: str) -> None:
+        """The Fraud Screener's card names the agent identity that serves it
+        (`serving_agent_id`). The gateway binds a delegation to the card to
+        that identity's principal, so it can hold the fraud screener to the
+        depth it was called at; under a depth limit (the screening agent's
+        grant has `max_delegation_depth` 2) a card that names none is refused
+        as a target, 403 DELEGATION_TARGET_UNBOUND. Set only when it differs:
+        it changes no card body and keeps the card's signature."""
+        self.step("agent_card.serving")
+        _, detail = self.cp.get(f"/v1/admin/agent-cards/{card_id}", tolerate=(404,))
+        detail = detail if isinstance(detail, dict) else {}
+        if detail.get("serving_agent_id") == agent_id:
+            ok("agent_card.serving", f"{FRAUD_CARD_NAME} served by {FRAUD_IDENTITY} ({agent_id})")
+            return
+        status, resp = self.cp.patch(f"/v1/admin/agent-cards/{card_id}", {"serving_agent_id": agent_id},
+                                     tolerate=(422,))
+        served = resp.get("serving_agent_id") if isinstance(resp, dict) else None
+        if status >= 400 or served != agent_id:
+            raise StepError("agent_card.serving",
+                            f"{FRAUD_CARD_NAME} does not name {FRAUD_IDENTITY} as its serving identity "
+                            f"(HTTP {status}: {_short(resp, 200)})")
+        ok("agent_card.serving", f"{FRAUD_CARD_NAME} served by {FRAUD_IDENTITY} ({agent_id}) (written)")
 
     def _ensure_identity(self, label: str, name: str, description: str, owner: str,
                          gid: str, grants: List[tuple], dist: str, spiffe_id: str) -> str:
@@ -1452,6 +2331,42 @@ class Provisioner:
             added += 1
         ok(f"identity.{label}.grants", f"{len(grants)} grant(s), {added} added")
         return aid
+
+    def _converge_binding(self, label: str, aid: str, binding: str) -> None:
+        """The identity's credential binding: `pop` for the screening agent
+        (proof of possession: its DPoP-bound token), `mtls` for the fraud
+        screener (its X.509-SVID over mutual TLS). From then on the gateway
+        refuses either agent's bearer JWT-SVID and any API key at
+        authentication, and the lifecycle gate no longer counts their earlier
+        bearer calls. The time it was first set is kept in .demo.env
+        (verify.py reads every call of the agent since then). `any` (the
+        API-key walkthrough) holds the agent to no form, so no time is kept."""
+        step = f"identity.{label}.binding"
+        self.step(step)
+        _, cur = self.cp.get(f"/v1/admin/agent-identities/{aid}")
+        cur = cur if isinstance(cur, dict) else {}
+        since_key = f"{label.upper()}_BINDING_SINCE"
+        holds = binding != CREDENTIAL_BINDING_ANY
+        if cur.get("credential_binding") == binding:
+            self.ids[since_key] = (self.env.get(since_key) or now_iso()) if holds else None
+            ok(step, f"{binding}" + (f" (since {self.ids[since_key]})" if holds else ""))
+            return
+        status, after = self.cp.patch(f"/v1/admin/agent-identities/{aid}", {"credential_binding": binding},
+                                      tolerate=(409, 422))
+        if status >= 400:
+            detail = after.get("detail") if isinstance(after, dict) else None
+            if isinstance(detail, dict) and detail.get("code") == "credential_binding_refuses_api_key":
+                raise StepError(step, (
+                    f"credential_binding {binding} refused (HTTP {status} credential_binding_refuses_api_key): "
+                    f"live API key(s) {', '.join(map(str, detail.get('api_key_ids') or []))} are bound to the "
+                    f"agent, which a {binding} binding never accepts; revoke or unbind them (Admin Console, the "
+                    "resource group's API keys) and run setup again"))
+            raise StepError(step, f"credential_binding {binding} refused (HTTP {status}): {_short(after, 300)}")
+        after = after if isinstance(after, dict) else {}
+        if after.get("credential_binding") not in (None, binding):
+            raise StepError(step, f"the Control Plane did not keep credential_binding {binding}: {_short(after, 300)}")
+        self.ids[since_key] = now_iso() if holds else None
+        ok(step, f"{cur.get('credential_binding') or 'any'} -> {binding}")
 
     def _converge_workload_subject(self, label: str, aid: str, spiffe_id: str) -> None:
         """The identity is the one whose subject is the agent's SPIFFE ID, at the
@@ -1746,15 +2661,22 @@ class Provisioner:
         _, resp = self.cp.get("/v1/admin/argument-policies")
         existing = find(listing(resp, "policies", "argument_policies"), name=ARG_POLICY_NAME)
         if existing:
+            if (existing.get("group_ids") or []) == [gid]:
+                ok("argument_policy", f"{ARG_POLICY_NAME} ({existing['id']}) bound to the demo system: unchanged")
+                return
+            # A change of the groups names the revision it was read at (409 stale_revision otherwise).
             self.cp.patch(f"/v1/admin/argument-policies/{existing['id']}/groups",
-                          {"group_ids": [gid]}, tolerate=(400, 404, 409))
+                          {"group_ids": [gid], "revision": existing.get("revision")})
             ok("argument_policy", f"{ARG_POLICY_NAME} ({existing['id']}) rebound")
             return
         payload = {
             "name": ARG_POLICY_NAME,
             "description": "Human oversight (Art 14): a decline or a loan over 25,000 EUR is held for an "
                            "underwriter before applications_set_recommendation is executed.",
-            "surface": "mcp_input", "target": "applications_set_recommendation", "argument_key": "*",
+            # The policy names the server whose tool it judges.
+            "surface": "mcp_input",
+            "target": mcp_target(self.ids["applications_mcp_server_id"], "applications_set_recommendation"),
+            "argument_key": "*",
             "analyzer": "json",
             "analyzer_config": {"schema": {"required": ["recommendation", "amount_eur"]}},
             "severity": "deny", "enabled": True,
@@ -1820,6 +2742,192 @@ class Provisioner:
         ok("envelope", f"{len(terms)} term(s) set")
 
     # -- 11. assurance ------------------------------------------------------
+    # -- 11e. runtime hooks (Enterprise Edition) -----------------------------
+    def runtime_hooks_setup(self) -> None:
+        """The screening agent's own tool, write_file, governed through runtime
+        hooks: declared on the demo system with the mode, granted to the
+        screening agent, and confined by two host-tool argument policies (the
+        path under /letters/, a decline letter held for an underwriter).
+        Idempotent: each is written only when it differs."""
+        section("11e. Runtime hooks (Enterprise Edition)")
+        gid = self.ids["demo_group_id"]
+        self.step("runtime_hooks.settings")
+        path = f"{RUNTIME_HOOKS_PREFIX}/ai-systems/{gid}"
+        _, cur = self.cp.get(path)
+        cur = cur if isinstance(cur, dict) else {}
+        mode = cur.get("mode") if cur.get("mode") in RUNTIME_HOOKS_MODES_KEPT else RUNTIME_HOOKS_MODE
+        if self.require_hooks:
+            mode = RUNTIME_HOOKS_MODE_REQUIRED
+        want = {
+            "mode": mode,
+            "declared_host_tools": copy.deepcopy(DECLARED_HOST_TOOLS),
+            # Kept as the console left them: setup.py owns the mode's default and the tools only.
+            "evaluations_per_minute": cur.get("evaluations_per_minute"),
+            "hold_principal_on_critical": cur.get("hold_principal_on_critical", True),
+        }
+        have_tools = sorted((cur.get("declared_host_tools") or []), key=lambda t: str(t.get("name")))
+        summary = f"mode {mode}, host tool {HOST_TOOL}"
+        if cur.get("mode") == mode and have_tools == DECLARED_HOST_TOOLS:
+            ok("runtime_hooks.settings", summary)
+        else:
+            self.cp.put(path, want)
+            ok("runtime_hooks.settings", f"{summary} (written)")
+
+        self.step("runtime_hooks.grant")
+        aid = self.ids["screening_agent_id"]
+        grants_path = f"{RUNTIME_HOOKS_PREFIX}/agents/{aid}/grants"
+        _, have = self.cp.get(grants_path)
+        if find(listing(have, "grants"), action_type=HOST_TOOL_ACTION, target=HOST_TOOL, effect="allow"):
+            ok("runtime_hooks.grant", f"{SCREENING_IDENTITY} may run {HOST_TOOL}")
+        else:
+            self.cp.post(grants_path, {"action_type": HOST_TOOL_ACTION, "target": HOST_TOOL, "effect": "allow"},
+                         tolerate=(409,))
+            ok("runtime_hooks.grant", f"{SCREENING_IDENTITY} may run {HOST_TOOL} (granted)")
+
+        self.step("runtime_hooks.policies")
+        _, rows = self.cp.get(f"{RUNTIME_HOOKS_PREFIX}/argument-policies")
+        rows = rows if isinstance(rows, list) else listing(rows, "policies")
+        for policy in HOST_TOOL_POLICIES:
+            stored = find(rows, name=policy["name"])
+            if stored is None:
+                _, resp = self.cp.post(f"{RUNTIME_HOOKS_PREFIX}/argument-policies", policy_body(policy, gid))
+                ok("runtime_hooks.policy", f"{policy['name']} ({ident(resp) or 'created'})")
+            elif policy_differs(stored, policy, gid):
+                self.cp.put(f"{RUNTIME_HOOKS_PREFIX}/argument-policies/{stored['id']}", policy_body(policy, gid))
+                ok("runtime_hooks.policy", f"{policy['name']} ({stored['id']}) converged")
+            else:
+                ok("runtime_hooks.policy", f"{policy['name']} ({stored['id']})")
+
+    def consumption_setup(self) -> None:
+        """The run policy that consumes the fraud screener's outcome: a recommendation
+        is recorded only against a fresh screening of this version of the application.
+        Created in audit (what it would refuse is recorded, nothing is refused);
+        --enforce-consumption moves it to enforce, and a re-run keeps the mode it is in.
+        Needs the screener's catalogue to require the record, the as_of and the ruleset
+        (outcomes.json): the Control Plane refuses the policy otherwise."""
+        section("11d. Run policy: recommendations consume the screening")
+        gid, fraud_gid = self.ids["demo_group_id"], self.ids["fraud_group_id"]
+        self.step("run_policies.edge")
+        _, resp = self.cp.get(f"/v1/admin/ai-systems/{gid}/dependencies")
+        edge = find(listing(resp, "dependencies"), depends_on_system_id=fraud_gid)
+        if edge is None:
+            raise StepError("run_policies.edge", f"{DEMO_SYSTEM_NAME} has no dependency on {FRAUD_SYSTEM_NAME}; "
+                                                 "step 9b declares it")
+        self.step("run_policies.consumption")
+        want = scene_policies.consumption_policy(
+            APPLICATIONS_MCP_NAME, edge["id"], "enforce" if self.enforce_consumption else "audit")
+        base = f"/v1/admin/ai-systems/{gid}/run-policies"
+        _, resp = self.cp.get(base)
+        stored = find(listing(resp, "policies", "run_policies"), id=want["id"])
+        if stored is None:
+            status, resp = self.cp.post(base, want, tolerate=(409, 422))
+            if status == 422:
+                raise StepError("run_policies.consumption", f"the Control Plane refused the policy: "
+                                                            f"{_short(resp, 400)}")
+            ok("run_policies.consumption", f"{want['id']} created in {want['mode']}")
+        elif scene_policies.consumption_differs(stored, want, keep_mode=not self.enforce_consumption):
+            keep = stored.get("mode") if not self.enforce_consumption else want["mode"]
+            status, resp = self.cp.put(f"{base}/{want['id']}", {**want, "mode": keep}, tolerate=(422,))
+            if status == 422:
+                raise StepError("run_policies.consumption", f"the Control Plane refused the policy: "
+                                                            f"{_short(resp, 400)}")
+            ok("run_policies.consumption", f"{want['id']} converged ({keep})")
+        else:
+            ok("run_policies.consumption", f"{want['id']} ({stored.get('mode')})")
+
+    def customer_acs_setup(self) -> None:
+        """The customer's ACS manifests on the loan AI System, in enforce: the Rego half
+        (letters, the approval rule, scope all: hooked actions and gateway tool calls)
+        and the Cedar half (a decline letter names its reason code, scope hooks). The
+        manifest's `pii` annotator is bound to a PII guardrail config made for it."""
+        section("11f. Customer ACS manifests (Enterprise Edition)")
+        gid = self.ids["demo_group_id"]
+        self.step("acs.guardrail")
+        _, resp = self.cp.get("/v1/admin/guardrails/configs")
+        configs = listing(resp, "configs")
+        config = find(configs, name=scene_policies.PII_GUARDRAIL_NAME)
+        if config is None:
+            _, made = self.cp.post("/v1/admin/guardrails/configs", scene_policies.pii_guardrail_payload(ALL_SURFACES),
+                                   tolerate=(409,))
+            config_id = ident(made, "config")
+            ok("acs.guardrail", f"{scene_policies.PII_GUARDRAIL_NAME} ({config_id}) created")
+        else:
+            config_id = config["id"]
+            ok("acs.guardrail", f"{scene_policies.PII_GUARDRAIL_NAME} ({config_id})")
+        self.step("acs.output_redaction")
+        out_config = find(configs, name=scene_policies.OUTPUT_GUARDRAIL_NAME)
+        if out_config is None:
+            _, made = self.cp.post("/v1/admin/guardrails/configs",
+                                   scene_policies.output_guardrail_payload(ALL_SURFACES, gid), tolerate=(409,))
+            ok("acs.output_redaction", f"{scene_policies.OUTPUT_GUARDRAIL_NAME} ({ident(made, 'config')}) created")
+        else:
+            ok("acs.output_redaction", f"{scene_policies.OUTPUT_GUARDRAIL_NAME} ({out_config['id']})")
+        settings_path = f"{RUNTIME_HOOKS_PREFIX}/ai-systems/{gid}"
+        _, current = self.cp.get(settings_path)
+        wanted = scene_policies.output_surfaces((current or {}).get("guardrail_surfaces") if isinstance(current, dict) else {})
+        self.cp.put(f"{settings_path}/guardrail-surfaces", wanted)
+        ok("acs.output_redaction", f"PII redaction on host_output: {wanted['host_output']}")
+        self.step("acs.attachments")
+        base = f"{RUNTIME_HOOKS_PREFIX}/ai-systems/{gid}/acs-attachments"
+        _, resp = self.cp.get(base)
+        stored_rows = listing(resp, "attachments")
+        try:
+            bodies = scene_policies.acs_attachment_bodies(config_id, acs_catalog_ids(self.ids))
+        except KeyError as exc:
+            raise StepError("acs.attachments", f"the ACS catalog needs {exc.args[0]}, which setup has not made") from exc
+        except ValueError as exc:
+            raise StepError("acs.attachments", str(exc)) from exc
+        for body in bodies:
+            stored = find(stored_rows, name=body["name"])
+            if stored is None:
+                status, resp = self.cp.post(base, body, tolerate=(409, 422))
+                if status in (409, 422):
+                    raise StepError("acs.attachments", acs_refusal(body["name"], resp))
+                ok("acs.attachment", f"{body['name']} created (position {body['position']}, scope {body['scope']})")
+            else:
+                status, resp = self.cp.put(f"{base}/{stored['id']}", body, tolerate=(409, 422))
+                if status in (409, 422):
+                    raise StepError("acs.attachments", acs_refusal(body["name"], resp))
+                ok("acs.attachment", f"{body['name']} ({stored['id']}) converged")
+
+    def dotnet_agent_setup(self) -> None:
+        """The .NET letters agent: a workload identity of its own (its SPIFFE ID, its
+        release declared from the project file), a member of the demo system, and allowed
+        to run the host tool write_file. The letters policies judge it like any other agent."""
+        section("11h. The .NET letters agent (Enterprise Edition)")
+        gid = self.ids["demo_group_id"]
+        aid = self._ensure_identity("dotnet", DOTNET_IDENTITY,
+                                    "The .NET letters agent's workload identity (the loan letters through runtime hooks).",
+                                    "Credit Risk", gid, [], DOTNET_DIST, DOTNET_SPIFFE_ID)
+        self.ids["dotnet_agent_id"] = aid
+        self.step("runtime_hooks.dotnet_grant")
+        grants_path = f"{RUNTIME_HOOKS_PREFIX}/agents/{aid}/grants"
+        _, have = self.cp.get(grants_path)
+        if find(listing(have, "grants"), action_type=HOST_TOOL_ACTION, target=HOST_TOOL, effect="allow"):
+            ok("runtime_hooks.dotnet_grant", f"{DOTNET_IDENTITY} may run {HOST_TOOL}")
+        else:
+            self.cp.post(grants_path, {"action_type": HOST_TOOL_ACTION, "target": HOST_TOOL, "effect": "allow"},
+                         tolerate=(409,))
+            ok("runtime_hooks.dotnet_grant", f"{DOTNET_IDENTITY} may run {HOST_TOOL} (granted)")
+
+    def fraud_hooks_setup(self) -> None:
+        """--require-hooks: the fraud screener's AI System is `required` too, so a
+        delegation that reaches it must come through hooks (its host joins the
+        caller's run)."""
+        section("11g. Fraud screener requires runtime hooks (Enterprise Edition)")
+        self.step("runtime_hooks.fraud")
+        path = f"{RUNTIME_HOOKS_PREFIX}/ai-systems/{self.ids['fraud_group_id']}"
+        _, cur = self.cp.get(path)
+        cur = cur if isinstance(cur, dict) else {}
+        if cur.get("mode") == RUNTIME_HOOKS_MODE_REQUIRED:
+            ok("runtime_hooks.fraud", f"{FRAUD_SYSTEM_NAME} mode required")
+            return
+        self.cp.put(path, {"mode": RUNTIME_HOOKS_MODE_REQUIRED,
+                           "declared_host_tools": cur.get("declared_host_tools") or [],
+                           "evaluations_per_minute": cur.get("evaluations_per_minute"),
+                           "hold_principal_on_critical": cur.get("hold_principal_on_critical", True)})
+        ok("runtime_hooks.fraud", f"{FRAUD_SYSTEM_NAME} mode required (written)")
+
     def assurance(self) -> None:
         section("12. Assurance")
         demo_gid = self.ids["demo_group_id"]
@@ -1854,6 +2962,7 @@ class Provisioner:
             ok("response_policy", f"{RESPONSE_POLICY_NAME} ({ident(resp, 'policy') or 'exists'})")
 
         self.data_scope()
+        self.run_continuity()
 
         self.step("checks")
         _, resp = self.cp.get("/v1/admin/assurance-checks", tolerate=(404,))
@@ -1981,18 +3090,19 @@ class Provisioner:
                 warn("report", f"could not generate the monthly report (HTTP {status}): {_short(resp, 160)}")
 
     def data_scope(self) -> None:
-        """The demo system's run data scope (DATA_SCOPE). It is part of the
-        contract closure, so it is written only when it differs: an unchanged
-        re-run must not drift the contract. The mode is kept as the console
-        left it (switching to enforce for the breach demo is an operator's
-        call, not something a re-run undoes)."""
+        """The demo system's run data scope (DATA_SCOPE), in `enforce`. It is
+        part of the contract closure, so it is written only when it differs: an
+        unchanged re-run must not drift the contract. A scope an operator moved
+        to `audit` is moved back: under `audit` no action is protected, and the
+        run identity scene (verify.py) needs a protected action."""
         self.step("data_scope")
         gid = self.ids["demo_group_id"]
         _, cur = self.cp.get(f"/v1/admin/ai-systems/{gid}/data-scope", tolerate=(404,))
         cur = cur if isinstance(cur, dict) else {}
-        want = dict(DATA_SCOPE)
-        if cur.get("mode") in ("audit", "enforce"):
-            want["mode"] = cur["mode"]
+        want = data_scope_for(getattr(self, "runtime_hooks", False), self.ids)
+        if cur.get("mode") == "audit":
+            warn("data_scope", "the scope was in audit: moved to enforce (protected actions need the run handle; "
+                               "DESIGN.md section 5.12)")
 
         def norm(cfg: Dict[str, Any]) -> Dict[str, Any]:
             out = {k: cfg.get(k) for k in DATA_SCOPE_FIELDS}
@@ -2011,6 +3121,31 @@ class Provisioner:
         # Advice for enforce (the agent declares a scope in every application run).
         for note in (resp or {}).get("warnings") or [] if isinstance(resp, dict) else []:
             warn("data_scope", str(note))
+
+    def run_continuity(self) -> None:
+        """The demo system's run continuity (RUN_CONTINUITY), through
+        `PUT /v1/admin/ai-systems/{id}/run-continuity`; written only when the
+        stored value differs (it is in the contract closure). Reports the value
+        the gateway enforces and the protected actions it names."""
+        self.step("run_continuity")
+        gid = self.ids["demo_group_id"]
+        path = f"/v1/admin/ai-systems/{gid}/run-continuity"
+        _, cur = self.cp.get(path, tolerate=(404,))
+        cur = cur if isinstance(cur, dict) else {}
+        written = cur.get("run_continuity") != RUN_CONTINUITY
+        if written:
+            _, cur = self.cp.put(path, {"run_continuity": RUN_CONTINUITY})
+            cur = cur if isinstance(cur, dict) else {}
+        source = cur.get("effective_source") if isinstance(cur.get("effective_source"), dict) else {}
+        protected = sorted(a.get("action") for a in cur.get("protected_actions") or [] if isinstance(a, dict))
+        ok("run_continuity", f"{RUN_CONTINUITY}{' (written)' if written else ''}; enforced "
+                             f"{cur.get('effective') or '?'} ({source.get('kind') or '?'}), "
+                             f"{len(protected)} protected action(s)")
+        if cur.get("effective") not in ("required_for_protected", "required"):
+            raise StepError("run_continuity", f"the gateway enforces {cur.get('effective')!r}, not {RUN_CONTINUITY}")
+        if not protected:
+            warn("run_continuity", "no protected action: the data scope is not enforced, so the run identity "
+                                   "scene has nothing to refuse")
 
     def _put_profile(self, label: str, gid: str, profile: Dict[str, Any]) -> None:
         dropped: List[str] = []
@@ -2068,18 +3203,70 @@ class Provisioner:
                                             {"to_stage": to_stage, "approved_by": owner},
                                             tolerate=(400, 409, 422))
                 if status == 409:
-                    detail = resp.get("detail") if isinstance(resp, dict) else {}
-                    unmet = ((detail or {}).get("decision") or {}).get("unmet") if isinstance(detail, dict) else None
-                    print(f"✗ lifecycle.{label}: {to_stage} refused by the gate")
-                    for req in unmet or []:
-                        print(f"    unmet: {req.get('key')}: {req.get('label')} ({req.get('detail')})")
-                    if not unmet:
-                        print(f"    {_short(detail, 400)}")
+                    self.print_gate_refusal(label, to_stage, resp)
                     sys.exit(1)
                 if status >= 400:
                     raise StepError(f"lifecycle.{label}", f"HTTP {status}: {_short(resp, 300)}")
                 stage = to_stage
                 ok(f"lifecycle.{label}", f"-> {to_stage} (approved_by {owner})")
+
+    def print_gate_refusal(self, label: str, to_stage: str, resp: Any) -> None:
+        """The gate refused a move: every unmet requirement, and for the
+        identity floor, per agent, why each form at the required level cannot
+        be presented (and what to do about it)."""
+        detail = resp.get("detail") if isinstance(resp, dict) else {}
+        unmet = ((detail or {}).get("decision") or {}).get("unmet") if isinstance(detail, dict) else None
+        print(f"✗ lifecycle.{label}: {to_stage} refused by the gate")
+        for req in unmet or []:
+            print(f"    unmet: {req.get('key')}: {req.get('label')} ({req.get('detail')})")
+            if req.get("key") == IDENTITY_REQUIREMENT:
+                for line in gate_form_lines(req):
+                    print(f"      {line}")
+        if not unmet:
+            print(f"    {_short(detail, 400)}")
+
+    # -- 9. the Demo System's own identity policy ----------------------------
+    def demo_identity_policy(self) -> None:
+        """The Demo System requires proof of possession (`workload_pop`),
+        enforced, from its first call: its agent presents a DPoP-bound token,
+        a bearer token is refused at every stage, not only in production, and
+        the Control Plane mints no API key in the system (422
+        key_refused_by_identity_policy). The policy can only add to what the system
+        inherits (the platform's floors stay in force; at `active` a high-risk
+        system requires workload_pop whatever it says). The other members are
+        the inherited floor's. The development-stage walkthrough
+        (`BRUTOR_DEMO_AUTH=api_key`) clears it, so the keys work there until
+        promotion."""
+        step = "identity_policy.demo"
+        self.step(step)
+        gid = self.ids["demo_group_id"]
+        path = f"/v1/admin/resource-groups/{gid}/identity-policy"
+        _, current = self.cp.get(path)
+        current = current if isinstance(current, dict) else {}
+        stored = current.get("policy")
+        if DEMO_AUTH != "workload":
+            if stored is not None:
+                self.cp.put(path, {"policy": None})
+                ok(step, "cleared for the API-key walkthrough")
+            else:
+                ok(step, "none (API-key walkthrough)")
+            return
+        inherited = current.get("inherited_floor") or {}
+        want = {k: inherited.get(k) for k in ("mode", "min_assurance", "allow_user_keys",
+                                               "allowed_issuers", "max_token_lifetime_s",
+                                               "max_key_ttl_days", "network_findings_include_workload",
+                                               "key_refused_network_classes")}
+        want["mode"] = "enforce"
+        if level_rank(want.get("min_assurance") or "key") < level_rank(AGENT_LEVEL):
+            want["min_assurance"] = AGENT_LEVEL
+        want["allow_user_keys"] = False
+        if stored == want:
+            ok(step, f"{want['min_assurance']}, enforced, no personal keys")
+            return
+        status, resp = self.cp.put(path, {"policy": want}, tolerate=(422,))
+        if status >= 400:
+            raise StepError(step, f"HTTP {status}: {_short(resp, 300)}")
+        ok(step, f"{want['min_assurance']}, enforced, no personal keys")
 
     # -- residency (opt-in) -------------------------------------------------
     def residency_profile(self) -> None:
@@ -2101,13 +3288,20 @@ class Provisioner:
         self.step("write_env")
         values = dict(self.env)
         values.update({
-            "BRUTOR_CREDENTIAL": AGENT_CREDENTIAL,
+            # Each agent's credential: its proof-of-possession form, or the
+            # development-stage keys (BRUTOR_DEMO_AUTH=api_key in .env). With
+            # proof of possession the key names are empty: no key exists.
+            "BRUTOR_CREDENTIAL": agent_credential("screening"),
+            "FRAUD_BRUTOR_CREDENTIAL": agent_credential("fraud"),
+
             "BRUTOR_API_KEY": self.ids["screening_api_key"],
             "FRAUD_BRUTOR_API_KEY": self.ids["fraud_api_key"],
             "APPLICATIONS_MCP_SERVER_ID": self.ids["applications_mcp_server_id"],
             "BUREAU_MCP_SERVER_ID": self.ids["bureau_mcp_server_id"],
             "SKILLS_MCP_SERVER_ID": self.ids["skills_mcp_server_id"],
             "FRAUD_CARD_ID": self.ids["fraud_card_id"],
+            BASIS_SIGNING_ENV: self.ensure_basis_signing_key(),
+            BASIS_SIGNING_KID_ENV: BASIS_SIGNING_KID,
             "FRAUD_CAPABILITY": FRAUD_CAPABILITY,
             "CLASSIFIER_MODEL": self.ids["classifier_model_name"],
             "DRAFTER_MODEL": self.ids["drafter_model_name"],
@@ -2118,6 +3312,17 @@ class Provisioner:
             "FRAUD_SYSTEM_GROUP_ID": self.ids["fraud_group_id"],
             "ORG_GROUP_ID": self.ids["org_group_id"],
         })
+        # The gateway's public URL (the base of the screening agent's DPoP
+        # proofs) and when each binding was first set (verify.py judges every
+        # call of the agent since then).
+        for key, name in (("gateway_public_url", "BRUTOR_GATEWAY_PUBLIC_URL"),
+                          ("SCREENING_BINDING_SINCE", "SCREENING_BINDING_SINCE"),
+                          ("FRAUD_BINDING_SINCE", "FRAUD_BINDING_SINCE")):
+            if self.ids.get(key):
+                values[name] = self.ids[key]
+            elif key in self.ids:
+                # the API-key walkthrough: no binding holds the agent to a form
+                values.pop(name, None)
         # The portal approver exists only in the Enterprise variant. Its
         # password is the one this run set, else the one a previous run
         # recorded; without the flag neither name is written.
@@ -2144,10 +3349,20 @@ class Provisioner:
         self.skill()
         self.agent_card()
         self.identities_and_keys()
+        self.demo_identity_policy()
         self.composition()
         self.declared_outcomes()
+        self.tool_prices()
+        self.run_policies()
         self.approvers()
         self.governance()
+        self.consumption_setup()
+        if getattr(self, "runtime_hooks", False):
+            self.runtime_hooks_setup()
+            self.customer_acs_setup()
+            self.dotnet_agent_setup()
+            if self.require_hooks:
+                self.fraud_hooks_setup()
         self.assurance()
         self.compliance()
         if self.residency:
@@ -2171,6 +3386,11 @@ class Provisioner:
         if self.portal_approver:
             print(f"  Enterprise Edition: User Portal (:3001) -> Inbox -> Approvals, as "
                   f"{PORTAL_UNDERWRITER_USER} (password: PORTAL_UNDERWRITER_PASSWORD in .demo.env)")
+        if getattr(self, "runtime_hooks", False):
+            print(f"\nRuntime hooks (Enterprise Edition): {DEMO_SYSTEM_DISPLAY} is in {RUNTIME_HOOKS_MODE}, "
+                  f"{HOST_TOOL} granted to {SCREENING_IDENTITY}.")
+            print("  Set BRUTOR_RUNTIME_HOOKS_WHEEL and BRUTOR_DEMO_RUNTIME_HOOKS=1 in .env, ./demo.sh start, then")
+            print("  ./demo.sh hooks-scene   (a letter outside /letters/ refused, a decline letter held and approved)")
         print("\nNext: ./demo.sh start   (starts the screening agent with .demo.env)")
 
 
@@ -2236,7 +3456,8 @@ def _expected_plan() -> str:
         return f"UNREADABLE ({exc})"
 
 
-def dry_run(residency: bool, skip_lifecycle: bool, portal_approver: bool = False) -> None:
+def dry_run(residency: bool, skip_lifecycle: bool, portal_approver: bool = False,
+            enforce_consumption: bool = False, require_hooks: bool = False) -> None:
     print(f"Brutor Demo System provisioning plan (dry run; nothing is called)")
     print(f"  edition: Community (or Enterprise)"
           + ("; --portal-approver: needs the Enterprise Edition User Portal" if portal_approver else ""))
@@ -2248,7 +3469,10 @@ def dry_run(residency: bool, skip_lifecycle: bool, portal_approver: bool = False
     print(f"  .demo.env: {'present, keys will be kept' if env else 'absent, keys will be minted'}")
     steps = [
         ("1. preflight", f"GET {CP_URL}/health, {GW_URL}/health, {GW_URL}/.well-known/brutor-evidence-keys.json, "
-                         f"{APPLICATIONS_HOST_URL}/health, {BUREAU_HOST_URL}/health, {FRAUD_HOST_URL}/health"),
+                         f"{APPLICATIONS_HOST_URL}/health, {BUREAU_HOST_URL}/health, {FRAUD_HOST_URL}/health; "
+                         f"the running gateway's BRUTOR_OUTBOUND_ALLOW_HOSTS (docker inspect of the `core` "
+                         f"service on {BRUTOR_NETWORK}) admits {', '.join(CORE_OUTBOUND_HOSTS)}; its "
+                         "BRUTOR_GATEWAY_PUBLIC_URL (the base of the DPoP proofs)"),
         ("2. models", f"find {CLASSIFIER_MODEL} and {DRAFTER_MODEL} in GET /v1/admin/llms; PATCH api_key; "
                       "import from /v1/admin/llm-catalog if missing"),
         ("3. org_unit", f"POST /v1/admin/resource-groups {ORG_NAME} (organization, '{ORG_DISPLAY}'); bind "
@@ -2267,16 +3491,28 @@ def dry_run(residency: bool, skip_lifecycle: bool, portal_approver: bool = False
         ("7. skill", f"{SKILL_NAME}: SKILL.md + affordability.py (sandbox) + policy.md; validate; publish; -> demo"),
         ("8. agent_card", f"{FRAUD_CARD_NAME}: live card from {FRAUD_HOST_URL}/.well-known/agent-card.json "
                           f"(fallback DESIGN 5.4, version {FALLBACK_FRAUD_CARD['version']} from "
-                          f"{FRAUD_DIST}/pyproject.toml); PATCH card_json + version when they differ; "
+                          f"{FRAUD_DIST}/pyproject.toml); PATCH card_json + version + outcome_signing_jwks (the demo "
+                          f"basis key's public JWK, kid {BASIS_SIGNING_KID}; the seed stays in .demo.env) when they differ; "
                           "sign; PUT /resource-groups/{demo}/agent-cards"),
-        ("9a. workload_idp", f"{WORKLOAD_IDP_NAME}: OIDC IdP, issuer {SPIRE_OIDC_ISSUER}, jwks_uri {SPIRE_JWKS_URI}, "
-                             f"workload_audiences [{WORKLOAD_AUDIENCE}] (find by issuer; PATCH what differs)"),
+        ("9a. workload_idp", f"{WORKLOAD_IDP_NAME}: OIDC IdP, SPIFFE preset (trust domain {SPIRE_TRUST_DOMAIN}), "
+                             f"issuer {SPIRE_OIDC_ISSUER}, no jwks_uri, "
+                             f"workload_audiences [{WORKLOAD_AUDIENCE}] (find by issuer; PATCH what differs); "
+                             f"POST /v1/admin/idps/{{idp}}/trust-bundle-sources https_web {SPIRE_BUNDLE_ENDPOINT} "
+                             "(default grace); wait for GET …/trust-bundle-status state ok"),
         ("9. identities", f"{SCREENING_IDENTITY} = {SCREENING_SPIFFE_ID}, {FRAUD_IDENTITY} = {FRAUD_SPIFFE_ID} "
                           f"(idp_server_id + idp_subject); {SCREENING_IDENTITY} (llm_call * rate 300/h; 10 mcp_tool; skill_exec skill id; a2a_call card depth 2) and "
                           f"{FRAUD_IDENTITY} (llm_call * rate 300/h); memberships; implementation ("
                           f"PATCH only what differs): {_implementation_plan(SCREENING_DIST)} and "
-                          f"{_implementation_plan(FRAUD_DIST)}; development-stage keys "
-                          f"{SCREENING_KEY_NAME}, {FRAUD_KEY_NAME}"),
+                          f"{_implementation_plan(FRAUD_DIST)}; credential_binding "
+                          f"{AGENT_FORMS['screening']['binding']} ({SCREENING_IDENTITY}, DPoP) and "
+                          f"{AGENT_FORMS['fraud']['binding']} ({FRAUD_IDENTITY}, X.509-SVID over mutual TLS), "
+                          f"no API key (a key never authenticates a pop or mtls agent; the keys "
+                          f"{SCREENING_KEY_NAME}, {FRAUD_KEY_NAME} an API-key walkthrough left are revoked first); "
+                          f"with BRUTOR_DEMO_AUTH=api_key: credential_binding {CREDENTIAL_BINDING_ANY}, then the "
+                          "development-stage keys, bound to the identities"),
+        ("9. identity_policy", f"PUT /v1/admin/resource-groups/{{demo}}/identity-policy: the inherited floor with "
+                                f"mode enforce, min_assurance {AGENT_LEVEL}, allow_user_keys false (cleared for "
+                                "BRUTOR_DEMO_AUTH=api_key)"),
         ("9b. composition", f"POST /v1/admin/ai-systems/{{demo}}/dependencies: {DEMO_SYSTEM_NAME} -> "
                             f"{FRAUD_SYSTEM_NAME} (shared_service via {FRAUD_CARD_NAME}, critical, "
                             "contributes to the decision, follows the active contract, same legal "
@@ -2285,12 +3521,23 @@ def dry_run(residency: bool, skip_lifecycle: bool, portal_approver: bool = False
                             f"{_expected_plan()} (from the screening agent's outcomes.json)"),
         ("9c. declared_outcomes", "PUT /v1/admin/ai-systems/{fraud,demo}/outcomes {outcomes} from "
                                   f"{_catalogue_plan(FRAUD_DIST)} and {_catalogue_plan(SCREENING_DIST)} "
-                                  "(only when the stored catalogue differs; 404 = the platform has no declared-outcomes endpoint)"),
+                                  "(only when the stored catalogue differs; 404 = the platform has no declared-outcomes endpoint); "
+                                  "PATCH /v1/admin/resource-groups/{fraud} {delegate_basis_health: true}"),
+        ("9d. tool_prices", "PUT /v1/admin/currency-rates/EUR {usd_per_unit}; PATCH /v1/admin/mcp-servers/{bureau} "
+                            "{tool_pricing: EUR per call}; PATCH /v1/admin/agent-cards/{fraud} {task_pricing: EUR per task} "
+                            "(only when the stored tables differ; every price is charged in USD at the rate)"),
+        ("9e. run_policies", "PATCH /v1/admin/mcp-servers/{bureau} {trusted_fact_source: true}; POST "
+                             "/v1/admin/ai-systems/{demo}/fact-extractors (the KYC result: verified, applicant_id, checked_at); "
+                             "POST .../run-policies credit-report-after-kyc in audit, the audit hit shown (skip-KYC probe), "
+                             "then PUT it in enforce (only when the stored rule differs)"),
         ("10. approvers",
          f"GET {TOOL_APPROVALS_PATH}/pending-count (the administrator can read approvals); held decisions "
          f"are decided by {ADMIN_USER} in the Admin Console, Mission Control -> Approvals, or with "
          f"approve.py (POST {TOOL_APPROVALS_PATH}/{{id}}/approve). Nothing is created"),
     ]
+    steps.insert(1, ("1h. preflight.runtime_hooks",
+                     f"GET {RUNTIME_HOOKS_PREFIX}/argument-policies: 200 = Enterprise Edition (step 11e runs), "
+                     "404 = Community Edition (step 11e is skipped), anything else stops setup"))
     if portal_approver:
         steps.insert(1, ("1e. preflight.portal",
                          f"POST {GW_URL}{PORTAL_LOGIN_PATH} {{}}: 404 = Community Edition gateway, stop before "
@@ -2303,6 +3550,16 @@ def dry_run(residency: bool, skip_lifecycle: bool, portal_approver: bool = False
             f"POST /v1/admin/end-user-groups {UNDERWRITER_GROUP_NAME}; "
             "POST /end-user-groups/{id}/members {end_user_ids}; "
             "POST /resource-groups/{demo}/end-user-groups {end_user_group_ids} (not in the contract closure)"))
+    path_rules = "; ".join(r["message"] for r in LETTERS_PATH_POLICY["rules"])
+    runtime_hooks_steps = [
+        ("11e. runtime_hooks (Enterprise Edition only)",
+         f"PUT {RUNTIME_HOOKS_PREFIX}/ai-systems/{{demo}} mode {RUNTIME_HOOKS_MODE} (observe or required kept; required with --require-hooks), "
+         f"declared_host_tools {[t['name'] for t in DECLARED_HOST_TOOLS]}; "
+         f"POST {RUNTIME_HOOKS_PREFIX}/agents/{{screening}}/grants {HOST_TOOL_ACTION} {HOST_TOOL} allow; "
+         f"host-tool argument policies '{LETTERS_PATH_POLICY_NAME}' ({path_rules}) and "
+         f"'{DECLINE_LETTER_POLICY_NAME}' (kind decline -> approval_required); data scope: "
+         f"{HOST_TOOL_SCOPE_NAME} unscoped"),
+    ]
     steps += [
         ("11. governance", f"guardrail '{BASELINE_GUARDRAIL_NAME}' on the org (PI block chat_input/mcp_output/a2a_inbound; "
                            f"secrets block chat_input/mcp_input); guardrail '{GUARDRAIL_NAME}' on both systems "
@@ -2311,19 +3568,49 @@ def dry_run(residency: bool, skip_lifecycle: bool, portal_approver: bool = False
                            f"envelope {sorted(ENVELOPE)}"),
         ("12. assurance", f"liveness demo continuous 1800/600/1, fraud on_demand; response policy "
                           f"'{RESPONSE_POLICY_NAME}'; data scope {DATA_SCOPE['mode']} over "
-                          f"{', '.join(k['key'] for k in DATA_SCOPE['keys'])} ({len(DATA_SCOPE['rules'])} rules); "
+                          f"{', '.join(k['key'] for k in DATA_SCOPE['keys'])} ({DATA_SCOPE_RULE_COUNT} rules, each MCP tool on its server); "
+                          f"run continuity {RUN_CONTINUITY} (PUT /ai-systems/{{demo}}/run-continuity); "
                           "checks: " + "; ".join(c["expression"] for c in CHECKS)),
         ("13. compliance", "enable eu-ai-act + gdpr; profiles (strict PUT, drop unknown keys); evidence rows "
                            + ", ".join(f"{k} ({f})" for k, _, f, _, _ in EVIDENCE)
                            + "; Art 50 notice; assets sync; monthly EU AI Act report"),
     ]
+    after_governance = next(i for i, (name, _) in enumerate(steps) if name == "11. governance") + 1
+    consumption_mode = "enforce" if enforce_consumption else "audit (a re-run keeps the mode it is in)"
+    consumption_steps = [
+        ("11d. run_policies",
+         f"POST /v1/admin/ai-systems/{{demo}}/run-policies '{scene_policies.CONSUMPTION_POLICY_ID}': consumes "
+         f"{scene_policies.FRAUD_OUTCOME} from the fraud screener ({{demo}} -> {{fraud}} edge) for "
+         f"mcp:{APPLICATIONS_MCP_NAME}/{scene_policies.RECOMMENDATION_TOOL}, record application "
+         f"(/application_id, version /application_version), ruleset {scene_policies.FRAUD_RULESET_GLOB}, "
+         f"max age {scene_policies.CONSUMPTION_MAX_AGE_SECONDS} s, mode {consumption_mode}"),
+    ]
+    acs_steps = [
+        ("11f. customer_acs (Enterprise Edition only)",
+         f"POST /v1/admin/guardrails/configs '{scene_policies.PII_GUARDRAIL_NAME}' (PII detector, no traffic); "
+         f"POST {RUNTIME_HOOKS_PREFIX}/ai-systems/{{demo}}/acs-attachments "
+         + "; ".join(f"'{n}' ({f}, scope {sc}, position {pos}, enforce)"
+                     for n, f, sc, pos in scene_policies.ACS_ATTACHMENTS)),
+    ]
+    acs_steps.append(("11h. dotnet_agent (Enterprise Edition only)",
+                      f"POST /v1/admin/agent-identities {DOTNET_IDENTITY} = {DOTNET_SPIFFE_ID} (release from the project "
+                      f"file), member of {{demo}}; POST {RUNTIME_HOOKS_PREFIX}/agents/{{dotnet}}/grants "
+                      f"{HOST_TOOL_ACTION} {HOST_TOOL} allow"))
+    if require_hooks:
+        acs_steps.append(("11g. fraud_hooks (Enterprise Edition only)",
+                          f"PUT {RUNTIME_HOOKS_PREFIX}/ai-systems/{{demo}} and /{{fraud}} mode "
+                          f"{RUNTIME_HOOKS_MODE_REQUIRED}"))
+    steps[after_governance:after_governance] = consumption_steps + runtime_hooks_steps + acs_steps
     if residency:
         steps.append(("residency", "PATCH /v1/admin/tenants/current data_residency eu-west-1, eu-central-1, block_global"))
     steps.append(("14. contract_and_gate",
                   "skipped (--skip-lifecycle)" if skip_lifecycle else
-                  "mint, approve, promote; lifecycle proposed -> approved -> active for both systems "
-                  "(stop and print detail.decision.unmet on 409)"))
-    steps.append(("15. write_env", f"{DEMO_ENV_FILE}: BRUTOR_CREDENTIAL ({AGENT_CREDENTIAL}), BRUTOR_API_KEY, FRAUD_BRUTOR_API_KEY, APPLICATIONS_MCP_SERVER_ID, "
+                  f"mint, approve, promote; lifecycle proposed -> approved -> active for {FRAUD_SYSTEM_NAME}, "
+                  f"then {DEMO_SYSTEM_NAME} (high risk: in production it requires workload_pop, which its agent "
+                  "presents with DPoP) (stop and print detail.decision.unmet, per agent and form, on 409)"))
+    steps.append(("15. write_env", f"{DEMO_ENV_FILE}: BRUTOR_CREDENTIAL ({agent_credential('screening')}), "
+                                   f"FRAUD_BRUTOR_CREDENTIAL ({agent_credential('fraud')}), BRUTOR_GATEWAY_PUBLIC_URL, "
+                                   "SCREENING_BINDING_SINCE, FRAUD_BINDING_SINCE, BRUTOR_API_KEY, FRAUD_BRUTOR_API_KEY, APPLICATIONS_MCP_SERVER_ID, "
                                    "BUREAU_MCP_SERVER_ID, SKILLS_MCP_SERVER_ID, FRAUD_CARD_ID, CLASSIFIER_MODEL, "
                                    "DRAFTER_MODEL, BRUTOR_TENANT_ID, DEMO_SYSTEM_GROUP_ID, FRAUD_SYSTEM_GROUP_ID"
                                    + (", PORTAL_UNDERWRITER_USER, PORTAL_UNDERWRITER_PASSWORD" if portal_approver else "")))
@@ -2349,15 +3636,27 @@ def main() -> int:
                          "can be decided in the User Portal as well (step 10e). Stops before changing "
                          "anything when the gateway serves no User Portal (Community Edition). Off by "
                          "default: an administrator decides in the Admin Console")
+    ap.add_argument("--enforce-consumption", action="store_true",
+                    help="move the run policy that consumes the fraud screener's outcome from audit "
+                         "(what it would refuse is recorded) to enforce (a stale, changed or missing "
+                         "screening refuses the recommendation)")
+    ap.add_argument("--require-hooks", action="store_true",
+                    help="ENTERPRISE EDITION ONLY: runtime hooks mode `required` on the demo system and "
+                         "on the fraud screener: an agent without hooks is refused, and the screener's "
+                         "host must join the caller's run through hooks (needs BRUTOR_DEMO_RUNTIME_HOOKS=1 "
+                         "on both agents)")
     args = ap.parse_args()
 
     if args.dry_run:
-        dry_run(args.residency, args.skip_lifecycle, portal_approver=args.portal_approver)
+        dry_run(args.residency, args.skip_lifecycle, portal_approver=args.portal_approver,
+                enforce_consumption=args.enforce_consumption, require_hooks=args.require_hooks)
         return 0
 
     started = time.time()
     prov = Provisioner(residency=args.residency, skip_lifecycle=args.skip_lifecycle,
                        portal_approver=args.portal_approver)
+    prov.enforce_consumption = args.enforce_consumption
+    prov.require_hooks = args.require_hooks
     try:
         prov.run()
     except StepError as exc:

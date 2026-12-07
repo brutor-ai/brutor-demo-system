@@ -69,10 +69,14 @@ class StrictCP(FakeCP):
         return self._answer("PUT", path, body, tolerate=tolerate)
 
 
+FIXED_BASIS_SEED = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"  # demo-only: 32 bytes 0..31
+
+
 def provisioner(cp):
     prov = setup.Provisioner.__new__(setup.Provisioner)
     prov.cp = prov.raw = cp
     prov.ids = {"demo_group_id": "rg-demo"}
+    prov.env = {setup.BASIS_SIGNING_ENV: FIXED_BASIS_SEED}
     return prov
 
 
@@ -137,7 +141,11 @@ class _Live:
 def _card_cp(stored_card, stored_version):
     return FakeCP({
         ("GET", "/v1/admin/agent-cards"): {"cards": [{"id": "card-1", "name": setup.FRAUD_CARD_NAME}]},
-        ("GET", "/v1/admin/agent-cards/card-1"): {"id": "card-1", "card_json": stored_card, "version": stored_version},
+        ("GET", "/v1/admin/agent-cards/card-1"): {"id": "card-1", "card_json": stored_card, "version": stored_version,
+                                                     "outcome_signing_jwks": {"keys": [setup.basis_signing_jwk(FIXED_BASIS_SEED)]},
+                                                     # as the Control Plane answers them: defaults filled in
+                                                     "skill_settings": {setup.FRAUD_CAPABILITY: {
+                                                         "data_classification": ["PII"], "enabled": True}}},
         ("PATCH", "/v1/admin/agent-cards/card-1"): {"id": "card-1"},
         ("POST", "/v1/admin/agent-cards/card-1/sign"): {"id": "card-1", "trust_tier": "tenant_signed"},
         ("PUT", "/v1/admin/resource-groups/rg-demo/agent-cards"): {"ok": True},

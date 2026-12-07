@@ -1,0 +1,44 @@
+# Lending compliance, Cedar half: one ACS intervention point binds one policy, so the Cedar policy of
+# the lending-compliance demo is its own attachment (position 1, after the Rego one). It judges only the
+# host tool the letters agent reports through runtime hooks, so it is imported with scope `hooks`.
+# policy_set below is policy/letters.cedar byte for byte.
+agent_control_specification_version: "0.5.0-alpha.1"
+metadata:
+  name: lending-compliance-cedar
+  owner: Lending compliance
+  description: A decline letter names its reason code
+policies:
+  letters_cedar:
+    type: cedar
+    policy_set: |
+      // Lending compliance: a decline letter names its reason code.
+      // The Cedar request is the ACS fixed mapping: principal Agent::"<verified agent id>",
+      // action Action::"<point>", resource Tool::"<tool>", context = the snapshot + annotations.
+
+      @id("baseline")
+      permit (principal, action, resource);
+
+      @id("decline_letter_missing_reason_code")
+      forbid (
+        principal,
+        action == Action::"pre_tool_call",
+        resource == Tool::"write_file"
+      )
+      when {
+        context has tool_call &&
+        context.tool_call has args &&
+        context.tool_call.args has kind &&
+        context.tool_call.args.kind == "decline" &&
+        !(context.tool_call.args has reason_code)
+      };
+intervention_points:
+  pre_tool_call:
+    policy_target: $snap.tool_call.args
+    policy_target_kind: tool_args
+    tool_name_from: $snap.tool_call.name
+    policy:
+      id: letters_cedar
+tools:
+  write_file:
+    description: Write a file on the agent's host
+    letter_field: body

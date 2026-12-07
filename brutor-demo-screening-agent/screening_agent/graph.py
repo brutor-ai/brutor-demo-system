@@ -22,8 +22,10 @@ action:
 A completed run reads 3 steps, 3 turns, 9 actions (10 when held): the
 ninth action is the fraud screener's own model call, joining at depth 1 with
 a turn of its own and no step (steps are the orchestrating agent's phases).
-process_application() is the driver: it opens the run context, invokes the
-graph and closes the run via POST /v1/runs/{root}/end when a node raised.
+process_application() is the driver: it opens the run at the gateway (POST
+/v1/runs, so its first call, applications_get, already carries the run handle:
+the call is a protected action once the data scope is enforced), invokes the
+graph and closes the run via POST /v1/runs/{handle}/end when a node raised.
 
 Declared outcomes (outcomes.py): the record step closes the run with
 X-Brutor-Outcome-Id application_processed.<variant> — loan_approved,
@@ -44,16 +46,33 @@ screening goes on without the referral check.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any, TypedDict
+from typing import Any, Iterator, TypedDict
 
 from .approvals import PendingApprovals
 from .config import Settings
 from .failures import Failure, classify_failure
-from .gateway import ApprovalRequired, DelegateDeviated, Gateway, PolicyBlocked, ToolError, new_ulid
-from .outcomes import FRAUD_OUTCOME, HELD_FOR_UNDERWRITER, RECOMMENDATION_OUTCOMES, expected_delegate_outcomes
+from .gateway import (
+    ApprovalRequired,
+    DelegateDeviated,
+    Gateway,
+    PolicyBlocked,
+    RunPolicyDenied,
+    ToolError,
+    new_ulid,
+    raise_for_version_conflict,
+)
+from .letters import LetterRefused, hooks_required, letter_args, open_letters, runtime_hooks_requested
+from .outcomes import (
+    FRAUD_OUTCOME,
+    HELD_FOR_UNDERWRITER,
+    RECOMMENDATION_OUTCOMES,
+    SENT_TO_MANUAL_REVIEW,
+    expected_delegate_outcomes,
+)
 from .prompts import classifier_messages, drafter_messages, ensure_disclosure
 from .rules import allowed_recommendations, final_recommendation, normalize_recommendation, policy_floor
 
@@ -106,6 +125,7 @@ class ScreeningState(TypedDict, total=False):
     tool_args: dict[str, Any]
     outcome_id: str
     approval_id: str
+    letter: dict[str, Any]
 
 
 @dataclass
@@ -117,6 +137,9 @@ class RunResult:
     error: str | None = None
     approval_id: str | None = None
     duration_ms: int = 0
+    # The run's root task id at the gateway (its id in the Admin Console), once
+    # the gateway named it; None when the run could not be opened.
+    root: str | None = None
     # Whose failure this was (failures.py): the application's, or the system's
     # (gateway, provider, governance). None when the run completed.
     failure: Failure | None = None
@@ -138,8 +161,32 @@ def _number(value: Any, what: str) -> float:
         raise ToolError(f"{what} is not a number: {value!r}") from exc
 
 
-def build_graph(gw: Gateway, settings: Settings, store: PendingApprovals):
-    """Compile the graph. Nodes are closures over the gateway client."""
+class LetterSlot:
+    """The hooked `write_file` of the run in progress (letters.py), or None.
+
+    Enterprise Edition variant only (BRUTOR_DEMO_RUNTIME_HOOKS=1): the record
+    step writes the decision letter through it. Without the variant the slot
+    stays empty and the record step writes no letter."""
+
+    def __init__(self) -> None:
+        self.current: Any = None
+        self.refused: str | None = None
+        self._store: Any = None
+
+    def store(self) -> Any:
+        """The process's letter files (LETTERS_ROOT, else one temporary
+        directory), the same for every run."""
+        if self._store is None:
+            from .letters import LetterStore
+
+            self._store = LetterStore.from_env()
+            log.info("letters are written under %s", self._store.root)
+        return self._store
+
+
+def build_graph(gw: Gateway, settings: Settings, store: PendingApprovals, letters: LetterSlot | None = None):
+    """Compile the graph. Nodes are closures over the gateway client (and, in
+    the runtime hooks variant, over the slot holding the run's hooked letters)."""
     from langgraph.graph import END, START, StateGraph
 
     apps = settings.applications_mcp_server_id
@@ -248,6 +295,11 @@ def build_graph(gw: Gateway, settings: Settings, store: PendingApprovals):
         applicant = app.get("applicant") or {}
         report = state["report"]
         payload = {
+            # The record the screening is about, and the version of it that was read:
+            # the screener reports both in its basis, and the recommendation is decided
+            # against the same version.
+            "application_id": state["application_id"],
+            "application_version": app.get("version"),
             "applicant_id": applicant.get("applicant_id"),
             "full_name": applicant.get("full_name"),
             "date_of_birth": applicant.get("date_of_birth"),
@@ -324,10 +376,10 @@ def build_graph(gw: Gateway, settings: Settings, store: PendingApprovals):
             },
         }
 
-    def record(state: ScreeningState) -> ScreeningState:
+    def commit_args(state: ScreeningState) -> dict[str, Any]:
         app = state["application"]
         final = state["final"]
-        tool_args = {
+        args = {
             "application_id": state["application_id"],
             "recommendation": final["recommendation"],
             "amount_eur": app.get("requested_amount_eur"),
@@ -337,18 +389,73 @@ def build_graph(gw: Gateway, settings: Settings, store: PendingApprovals):
             "fraud_verdict": state["fraud"]["verdict"],
             "customer_letter": final["customer_letter"],
         }
+        if app.get("version") is not None:
+            # The record version the recommendation was decided against.
+            args["application_version"] = app["version"]
+        return args
+
+    def rescreen(state: ScreeningState) -> ScreeningState:
+        """A run policy refused the commit for want of a fresh screening of this
+        version (expired, another version, none): read the application again,
+        screen it again and decide again, once."""
+        fresh: ScreeningState = dict(state)
+        for step in (intake, fraud_screen, decide):
+            fresh.update(step(fresh))
+        return fresh
+
+    def record(state: ScreeningState) -> ScreeningState:
+        tool_args = commit_args(state)
+        final = state["final"]
         outcome_id = RECOMMENDATION_OUTCOMES.get(final["recommendation"])
         if outcome_id is None:
             raise ToolError(f"no declared outcome for recommendation {final['recommendation']!r}")
         try:
-            gw.mcp_call(
-                settings.applications_mcp_server_id,
-                "applications_set_recommendation",
-                tool_args,
-                run_end="completed",
-                outcome_id=outcome_id,
-                **hdr("record"),
-            )
+            try:
+                result = gw.mcp_call(
+                    settings.applications_mcp_server_id,
+                    "applications_set_recommendation",
+                    tool_args,
+                    run_end="completed",
+                    outcome_id=outcome_id,
+                    **hdr("record"),
+                )
+                raise_for_version_conflict(result, "applications_set_recommendation")
+            except RunPolicyDenied as denied:
+                if not denied.needs_fresh_outcome:
+                    raise
+                # "Refusals teach": the refusal names what is missing, so screen
+                # again once. A second refusal hands the application to a person.
+                log.warning("run policy %s refused the recommendation (%s); screening %s again",
+                            denied.policy_id, denied.reason, state["application_id"])
+                state = {**state, **rescreen(state)}
+                final = state["final"]
+                tool_args = commit_args(state)
+                outcome_id = RECOMMENDATION_OUTCOMES.get(final["recommendation"])
+                if outcome_id is None:
+                    raise ToolError(f"no declared outcome for recommendation {final['recommendation']!r}") from denied
+                try:
+                    result = gw.mcp_call(
+                        settings.applications_mcp_server_id,
+                        "applications_set_recommendation",
+                        tool_args,
+                        run_end="completed",
+                        outcome_id=outcome_id,
+                        **hdr("record"),
+                    )
+                    raise_for_version_conflict(result, "applications_set_recommendation")
+                except RunPolicyDenied as again:
+                    if not again.needs_fresh_outcome:
+                        raise
+                    reason = f"a run policy still refuses the recommendation after a second screening ({again.reason})"
+                    gw.mcp_call(
+                        settings.applications_mcp_server_id,
+                        "applications_hand_off",
+                        {"application_id": state["application_id"], "reason": reason},
+                        run_end="completed",
+                        outcome_id=SENT_TO_MANUAL_REVIEW,
+                        **hdr("record"),
+                    )
+                    return {"tool_args": tool_args, "outcome_id": SENT_TO_MANUAL_REVIEW, "handed_off": reason}
         except ApprovalRequired as held:
             note = (
                 f"Held for underwriter, approval id {held.approval_id}: recommendation "
@@ -363,9 +470,22 @@ def build_graph(gw: Gateway, settings: Settings, store: PendingApprovals):
                 outcome_id=HELD_FOR_UNDERWRITER,
                 **hdr("record"),
             )
-            store.add(state["application_id"], held.approval_id, tool_args, gw.ctx.run_id if gw.ctx else "")
-            return {"tool_args": tool_args, "outcome_id": HELD_FOR_UNDERWRITER, "approval_id": held.approval_id}
-        return {"tool_args": tool_args, "outcome_id": outcome_id}
+            # The hold is bound to this run: the approved retry re-joins it
+            # (approvals.apply_approved), so the store keeps the run's latest handle.
+            assert gw.ctx is not None, "the record step runs inside the application's run"
+            store.add(state["application_id"], held.approval_id, tool_args, gw.ctx.held())
+            out = {"tool_args": tool_args, "outcome_id": HELD_FOR_UNDERWRITER, "approval_id": held.approval_id}
+            if letters is not None and (letters.current is not None or letters.refused):
+                # The customer is written to once the underwriter has decided.
+                out["letter"] = {"written": False, "reason": "recommendation_held"}
+            return out
+        out = {"tool_args": tool_args, "outcome_id": outcome_id}
+        if letters is not None:
+            letter = write_letter(letters, state["application_id"], final["recommendation"], final["customer_letter"],
+                                  final.get("rule_fired") or "drafter_recommendation")
+            if letter is not None:
+                out["letter"] = letter
+        return out
 
     graph = StateGraph(ScreeningState)
     nodes = {
@@ -387,6 +507,68 @@ def build_graph(gw: Gateway, settings: Settings, store: PendingApprovals):
     return graph.compile()
 
 
+def write_letter(letters: LetterSlot, application_id: str, recommendation: str, body: str,
+                 reason_code: str | None = None) -> dict[str, Any] | None:
+    """The decision letter, written with the run's hooked `write_file`; None
+    outside the runtime hooks variant. A refused or failed write is logged
+    and reported in the state: the recommendation is already recorded, so it
+    never turns the run into an error."""
+    if letters.current is None:
+        if letters.refused is None:
+            return None
+        return {"written": False, "reason": letters.refused}
+    args = letter_args(application_id, recommendation, body, reason_code)
+    try:
+        result = letters.current.write(args)
+    except LetterRefused as refused:
+        log.warning("letter %s (%s) refused at the gateway: %s", args["path"], args["kind"], refused)
+        return {"written": False, "path": args["path"], "kind": args["kind"], "reason": refused.reason}
+    except (OSError, ValueError) as exc:
+        log.error("letter %s could not be written: %s", args["path"], exc)
+        return {"written": False, "path": args["path"], "kind": args["kind"], "reason": type(exc).__name__}
+    log.info("letter %s (%s) written, %d bytes", args["path"], args["kind"], result["bytes"])
+    return {"written": True, "path": args["path"], "kind": args["kind"], "sha256": result["sha256"]}
+
+
+@contextlib.contextmanager
+def letters_session(gw: Gateway, letters: LetterSlot | None, run_id: str) -> Iterator[None]:
+    """The run's hook session (runtime hooks variant), in the slot for the
+    length of the run. A start the gateway refuses leaves the slot empty with
+    the reason: the run goes on, and no letter is written (the tool never runs
+    without an allow)."""
+    if letters is None or not runtime_hooks_requested():
+        yield
+        return
+    from .letters import load_sdk
+
+    sdk = load_sdk()
+    hooked = open_letters(gw, run_id, sdk=sdk, store=letters.store())
+    try:
+        hooked.__enter__()
+    except sdk.HookDenied as denied:
+        reason = str(denied.verdict.get("reason") or "denied")
+        log.error("run=%s runtime hooks session refused (%s): no letter is written", run_id, reason)
+        letters.current, letters.refused = None, reason
+        try:
+            yield
+        finally:
+            letters.refused = None
+        return
+    letters.current, letters.refused = hooked, None
+    if hooks_required():
+        gw.run_headers = hooked.run_headers
+    try:
+        yield
+    except BaseException as exc:
+        letters.current = None
+        gw.run_headers = None
+        hooked.__exit__(type(exc), exc, exc.__traceback__)
+        raise
+    letters.current = None
+    gw.run_headers = None
+    hooked.__exit__(None, None, None)
+
+
 def process_application(
     gw: Gateway,
     settings: Settings,
@@ -394,14 +576,23 @@ def process_application(
     application_id: str,
     *,
     graph=None,
+    letters: LetterSlot | None = None,
 ) -> RunResult:
-    """Run the graph for one application inside its own run and always close it."""
-    compiled = graph or build_graph(gw, settings, store)
+    """Run the graph for one application inside its own run and always close it.
+
+    A `graph` passed in brings its own `letters` slot (build_graph); without
+    one the graph is built here, with a slot of its own."""
+    if graph is None:
+        letters = letters or LetterSlot()
+        graph = build_graph(gw, settings, store, letters)
+    compiled = graph
     run_id = f"bds-{application_id}-{new_ulid()}"
     started = time.monotonic()
     with gw.run(run_id, scope={"application": application_id}) as ctx:
         try:
-            final_state = compiled.invoke({"application_id": application_id})
+            gw.open_run()
+            with letters_session(gw, letters, run_id):
+                final_state = compiled.invoke({"application_id": application_id})
             outcome = final_state["outcome_id"]
             result = RunResult(
                 application_id,
@@ -437,11 +628,12 @@ def process_application(
                 failure=classify_failure(exc),
             )
         result.duration_ms = int((time.monotonic() - started) * 1000)
+        result.root = ctx.root
     level = logging.INFO if result.state == "completed" else logging.ERROR
     log.log(
         level,
         "run=%s state=%s outcome=%s application=%s ms=%d%s%s",
-        run_id,
+        ctx.label(),
         result.state,
         result.outcome or "-",
         application_id,

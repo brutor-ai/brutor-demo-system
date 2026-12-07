@@ -1,0 +1,4 @@
+# Wheels staged by demo.sh for the image build (runtime hooks, Enterprise Edition variant).
+# Never committed: the package is licensed for the Enterprise Edition.
+*
+!.gitignore

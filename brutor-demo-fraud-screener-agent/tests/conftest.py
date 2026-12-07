@@ -30,6 +30,9 @@ def client(settings):
         yield c
 
 
+CALLER_RUN_HANDLE = "brr_v1.k1.SGFuZGxlT2ZUaGVDYWxsZXJzUnVu"
+
+
 def llm_response(indicators=None, suspicious=False):
     content = json.dumps({"fraud_indicators": indicators or [], "suspicious": suspicious})
     return httpx.Response(
@@ -41,7 +44,8 @@ def llm_response(indicators=None, suspicious=False):
             "model": "gpt-5.2",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
         },
-        headers={"x-brutor-run-id": "root-of-caller"},
+        # The gateway answers with a run handle of the caller's run, issued to the screener.
+        headers={"x-brutor-run-id": CALLER_RUN_HANDLE},
     )
 
 
@@ -78,5 +82,6 @@ def verdict_of(response):
     # carriers, and both name the verdict it carries.
     expected = f"screening_completed.{verdict['verdict']}"
     assert response.headers["x-brutor-outcome-id"] == expected
-    assert task["metadata"] == {"brutor.outcome.id": expected}
+    assert set(task["metadata"]) == {"brutor.outcome.id", "brutor.outcome.basis"}
+    assert task["metadata"]["brutor.outcome.id"] == expected
     return verdict

@@ -1,6 +1,7 @@
-"""The agent's credential: a JWT-SVID from the Workload API, refreshed before it
-expires, sent as the Bearer of every gateway call; the API key only when
-BRUTOR_CREDENTIAL=api_key (development stage)."""
+"""The agent's bearer credentials: a JWT-SVID from the Workload API
+(BRUTOR_CREDENTIAL=workload), refreshed before it expires, sent as the Bearer
+of every gateway call; the API key only when BRUTOR_CREDENTIAL=api_key
+(development stage). The default, DPoP, is test_dpop.py."""
 
 import logging
 
@@ -105,11 +106,13 @@ def test_every_call_carries_the_svid_including_the_llm_sdk_path(settings, fake):
     assert all(settings.api_key not in s for s in sent)
 
 
-def test_workload_is_the_default_and_needs_the_socket_not_a_key(monkeypatch):
+def test_workload_is_a_choice_and_needs_the_socket_not_a_key(monkeypatch):
     for name in ("BRUTOR_CREDENTIAL", "BRUTOR_API_KEY", "SPIFFE_ENDPOINT_SOCKET"):
         monkeypatch.delenv(name, raising=False)
     for name, value in {"APPLICATIONS_MCP_SERVER_ID": "a", "BUREAU_MCP_SERVER_ID": "b", "FRAUD_CARD_ID": "c"}.items():
         monkeypatch.setenv(name, value)
+    assert Settings.from_env().credential == "dpop"  # the default (test_dpop.py)
+    monkeypatch.setenv("BRUTOR_CREDENTIAL", "workload")
     s = Settings.from_env()
     assert s.credential == "workload"
     assert s.missing() == ["SPIFFE_ENDPOINT_SOCKET"]

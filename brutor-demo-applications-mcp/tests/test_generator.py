@@ -135,7 +135,7 @@ def _load_policy_script():
     import importlib.util
     from pathlib import Path
 
-    path = Path(__file__).resolve().parents[2] / "brutor-demo-affordability-skill" / "scripts" / "affordability.py"
+    path = Path(__file__).resolve().parents[2] / "brutor-demo-affordability-skill" / "affordability-check" / "scripts" / "affordability.py"
     if not path.exists():
         import pytest
 

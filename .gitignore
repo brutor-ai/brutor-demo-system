@@ -30,6 +30,9 @@ venv/
 coverage.xml
 htmlcov/
 
+# brutor-agent-auth wheels built from source for the image builds (sdk-wheels/README.md)
+brutor-demo-setup/sdk-wheels/*.whl
+
 # SPIRE's CA bundle, written by demo.sh spire (public, but per installation)
 brutor-demo-setup/spire/runtime/
 
