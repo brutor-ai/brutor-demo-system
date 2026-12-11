@@ -2037,7 +2037,6 @@ class Provisioner:
         Written only when different, so an unchanged re-run changes nothing."""
         section("9e. Run policy: credit report requires KYC")
         gid = self.ids["demo_group_id"]
-        base = f"/v1/admin/ai-systems/{gid}"
         server = f"/v1/admin/mcp-servers/{self.ids['bureau_mcp_server_id']}"
 
         self.step("run_policy.trusted")
@@ -2051,27 +2050,27 @@ class Provisioner:
             ok("run_policy.trusted", f"{BUREAU_MCP_NAME} is a trusted fact source (its results may carry facts)")
 
         self.step("run_policy.extractor")
-        _, listed = self.cp.get(f"{base}/fact-extractors")
+        _, listed = self.cp.get(f"/v1/admin/ai-systems/{gid}/fact-extractors")
         want = rps.extractor_body()
         row = find(listing(listed, "extractors"), action=want["action"], phase=want["phase"])
         if row and rps.extractor_declared(row):
             ok("run_policy.extractor", f"{want['action']}: unchanged")
         elif row:
-            self.cp.put(f"{base}/fact-extractors/{row['id']}", want)
+            self.cp.put(f"/v1/admin/ai-systems/{gid}/fact-extractors/{row['id']}", want)
             ok("run_policy.extractor", f"{want['action']}: put back")
         else:
-            self.cp.post(f"{base}/fact-extractors", want)
+            self.cp.post(f"/v1/admin/ai-systems/{gid}/fact-extractors", want)
             ok("run_policy.extractor", f"{want['action']}: verified, applicant_id (sensitive), checked_at")
 
         self.step("run_policy.rule")
-        _, listed = self.cp.get(f"{base}/run-policies")
+        _, listed = self.cp.get(f"/v1/admin/ai-systems/{gid}/run-policies")
         row = find(listing(listed, "policies"), id=rps.POLICY_ID)
-        path = f"{base}/run-policies/{rps.POLICY_ID}"
+        path = f"/v1/admin/ai-systems/{gid}/run-policies/{rps.POLICY_ID}"
         if row and rps.policy_declared(row, "enforce"):
             ok("run_policy.rule", f"{rps.POLICY_ID}: enforce, unchanged")
             return
         if not row:
-            self.cp.post(f"{base}/run-policies", rps.policy_body("audit"))
+            self.cp.post(f"/v1/admin/ai-systems/{gid}/run-policies", rps.policy_body("audit"))
             ok("run_policy.rule", f"{rps.POLICY_ID} created in audit mode")
             audit_first = True
         else:
