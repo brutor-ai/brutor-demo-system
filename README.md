@@ -539,6 +539,27 @@ from it), or export `BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD` in your shell. If you
 changed the password in the Admin Console, set `ADMIN_PASSWORD` instead.
 Without a password the scripts stop at sign-in and say so.
 
+**Two administrators: who mints a contract and who approves it.** Every AI
+System's contract is decided by two people. The tenant administrator (`admin`)
+mints each contract draft; a second administrator, `approver`, approves and
+promotes it. Brutor Agent Control enforces separation of duty: the person who
+minted a draft may not approve or promote it (`403 self_approval_refused`;
+self-approval is off unless the installation sets
+`BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED`), so a single administrator cannot put a
+contract into force. It is the same `approver` that approves the Hello World
+agent's contract in the Getting Started video. If it exists already, put its
+password in `APPROVER_PASSWORD` in `brutor-demo-setup/.env`: setup signs in as it
+and never changes it (its password, role and second factor stay as they are).
+If it does not exist, setup creates it (full name `Contract Approver`,
+`approver@example.com`, role Tenant Admin, which holds
+`ai_system_contract:approve`) with `APPROVER_PASSWORD`, or with a generated
+password that it writes to `brutor-demo-setup/.env` as `APPROVER_PASSWORD` (it
+prints that it wrote it, never the value). An `approver` with a second factor
+stops setup: approve and promote the drafts in the Admin Console as `approver`
+(AI Systems -> Contract), then run setup again. `verify.py` checks that each
+active contract was approved by someone other than its minter (`self_approved`
+false).
+
 The virtual environment keeps the setup scripts' dependencies (`setup.py`,
 `verify.py`) out of your system Python; `.venv/` is git-ignored. `demo.sh` runs
 whichever `python3` is first on your `PATH`, which is the environment's while it

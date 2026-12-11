@@ -1056,7 +1056,21 @@ the first unrecoverable error and says which step. Control Plane at `CP_URL`
     skip if a row of that kind and title exists. Notice config for the demo system.
     `POST /v1/admin/assets/sync`. Monthly EU AI Act report subscription.
 14. **Contract and gate.** For each system, **the fraud screener first**: mint
-    (`POST /ai-systems/{gid}/contracts`), approve, promote;
+    (`POST /ai-systems/{gid}/contracts`) as the administrator; approve and promote as
+    `approver`, a second tenant administrator (`POST /contracts/{id}/approve`, then
+    `/promote`). Separation of duty: the minter may not approve or promote its own
+    draft (`403 self_approval_refused`, self-approval off by default), so a default
+    single-admin install gets its second person here. `approver` is looked up
+    among the tenant's administrators (`GET /v1/admin/users/tenant`, without regard
+    to case); existing, it signs in with `APPROVER_PASSWORD` from `.env` (missing:
+    stop and say so) and is never changed; missing, it is created
+    (`POST /v1/admin/users/tenant`, `Contract Approver`, `approver@example.com`, the
+    default role Tenant Admin) with `APPROVER_PASSWORD` or a generated password
+    written to `.env`. Its session must hold `ai_system_contract:approve`
+    (`GET /v1/admin/users/me`), and a second factor owed stops setup (it is never
+    worked around). It is a Console session, so the decisions ask no step-up (that
+    is a CLI session's). It signs in only when a draft waits: an unchanged re-run
+    touches no account. Then
     `POST /ai-systems/{gid}/lifecycle {"to_stage": "approved", "approved_by":
     <owner>}` then `{"to_stage": "active", ...}`. On 409 print `detail.decision.unmet`,
     and for `workload_identity_enforced` each unable agent's forms at the required

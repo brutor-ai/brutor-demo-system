@@ -79,7 +79,7 @@ from setup import (  # noqa: E402  (shares the client and config with setup.py)
     APPLICATIONS_MCP_NAME, BUREAU_MCP_NAME, SKILL_NAME, SKILLS_SERVER_ID,
     AGENT_LEVEL, FRAUD_CAPABILITY, FRAUD_CARD_NAME, RUN_CONTINUITY, StepError, _stored_catalogue, expected_delegate_outcomes, find, implementation_declaration,
     level_rank, listing, admin_login, normalize_catalogue, outcome_catalogue,
-    read_demo_env, server_row,
+    read_demo_env, server_row, APPROVER_USER,
     DECLARED_HOST_TOOLS, HOST_TOOL, HOST_TOOL_ACTION, HOST_TOOL_POLICIES, RUNTIME_HOOKS_MODES_KEPT,
     RUNTIME_HOOKS_PREFIX, TOOL_APPROVALS_PATH, policy_differs,
 )
@@ -175,6 +175,36 @@ def check_identity_policy(cp: Client, rep: "Report", label: str, gid: str) -> Op
              f"{level}, {eff.get('mode')}, personal keys {'allowed' if eff.get('allow_user_keys') else 'refused'}"
              f" (risk tier {policy.get('eu_ai_act_risk_tier')})", met)
     return policy.get("eu_ai_act_risk_tier")
+
+
+def judge_contract_approval(contracts: Any) -> Tuple[Optional[bool], str]:
+    """Separation of duty on the active contract: approved by a person other
+    than the one who minted it (`self_approved` false, approver != minter).
+    (None, text) when there is no active contract to judge."""
+    rows = contracts.get("contracts") if isinstance(contracts, dict) else None
+    active = next((c for c in rows or [] if isinstance(c, dict) and c.get("status") == "active"), None)
+    if active is None:
+        return None, "no active contract"
+    minter, approver = active.get("created_by"), active.get("approved_by")
+    text = f"v{active.get('version')} minted by {minter or '?'}, approved by {approver or '?'}"
+    if active.get("self_approved"):
+        return False, text + " (self-approved)"
+    if not approver or approver == minter:
+        return False, text + " (no second person)"
+    if approver.lower() != APPROVER_USER.lower():
+        return True, text + f" (four eyes; not {APPROVER_USER}: approved outside setup)"
+    return True, text + " (four eyes)"
+
+
+def check_contract_approval(cp: Client, rep: "Report", label: str, gid: Optional[str],
+                            contracts: Any = None) -> None:
+    if not gid:
+        return
+    if contracts is None:
+        cp.step = f"contracts.{label}"
+        _, contracts = cp.get(f"/v1/admin/ai-systems/{gid}/contracts", tolerate=(404,))
+    good, text = judge_contract_approval(contracts)
+    rep.line(f"contract.approval.{label}", text, bool(good))
 
 
 def login() -> Client:
@@ -1243,6 +1273,8 @@ def main() -> int:
                              f"drifted={drifted}", active_v is not None and not drifted)
     else:
         rep.line("contract", "not readable", False)
+    check_contract_approval(cp, rep, "demo", gid, contracts)
+    check_contract_approval(cp, rep, "fraud", fraud_gid)
 
     cp.step = "runs"
     _, runs = cp.get(f"/v1/admin/ai-systems/{gid}/runs", params=dict(hours, limit=50), tolerate=(404,))

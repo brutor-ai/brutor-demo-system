@@ -553,6 +553,26 @@ PORTAL_UNDERWRITER_DISPLAY = "Anna Berg (Underwriter)"
 PORTAL_UNDERWRITER_EMAIL = "underwriter@borealis.example"
 UNDERWRITER_GROUP_NAME = "borealis-underwriters"
 UNDERWRITER_GROUP_DISPLAY = "Borealis Underwriters"
+# The second administrator who approves and promotes the AI Systems'
+# contracts (step 14). Separation of duty: the person who minted a contract
+# draft may not approve or promote it (`403 self_approval_refused`; an
+# installation allows that only with BRUTOR_CONTRACT_SELF_APPROVAL_ENABLED,
+# off by default), so the tenant administrator mints and `approver`, another
+# person, approves and promotes: four eyes on every contract. The same
+# `approver` approves the Hello World agent's contract in the Getting Started
+# video, so it may exist already (created in the Admin Console): it is then
+# used as it is, never changed. Created here, it gets the console dialog's
+# default role (Tenant Admin, which holds ai_system_contract:approve). No stock
+# password: APPROVER_PASSWORD in this directory's .env, else generated when
+# the account is created and written there.
+ADMIN_USERS_PATH = "/v1/admin/users/tenant"
+ME_PATH = "/v1/admin/users/me"
+APPROVER_USER = (os.environ.get("APPROVER_USER") or "").strip() or "approver"
+APPROVER_PASSWORD = os.environ.get("APPROVER_PASSWORD", "")
+APPROVER_FULL_NAME = "Contract Approver"
+APPROVER_EMAIL = "approver@example.com"
+APPROVER_PERMISSION = "ai_system_contract:approve"
+SELF_APPROVAL_REFUSED = "self_approval_refused"
 SKILLS_SERVER_ID = f"system-agent-skill-server-{TENANT_ID}"
 SKILLS_CONFIG_ID = f"system-agent-skill-server-config-{TENANT_ID}"
 
@@ -1164,6 +1184,28 @@ def write_demo_env(values: Dict[str, str]) -> None:
         os.chmod(DEMO_ENV_FILE, 0o600)
     except OSError:
         pass
+
+
+def set_env_value(path: str, key: str, value: str) -> None:
+    """Set KEY=value in an env file (this directory's .env): the line that
+    sets it is replaced, else one is appended; every other line is kept as
+    it is. Created with mode 600 when missing. The value is never printed."""
+    lines: List[str] = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    pattern = re.compile(rf"^\s*(export\s+)?{re.escape(key)}\s*=")
+    done = False
+    for i, line in enumerate(lines):
+        if pattern.match(line):
+            lines[i] = f"{key}={value}"
+            done = True
+    if not done:
+        lines.append(f"{key}={value}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o600)  # it holds a password now, whatever mode it had
 
 
 # --------------------------------------------------------------------------- #
@@ -1995,7 +2037,6 @@ class Provisioner:
         Written only when different, so an unchanged re-run changes nothing."""
         section("9e. Run policy: credit report requires KYC")
         gid = self.ids["demo_group_id"]
-        base = f"/v1/admin/ai-systems/{gid}"
         server = f"/v1/admin/mcp-servers/{self.ids['bureau_mcp_server_id']}"
 
         self.step("run_policy.trusted")
@@ -2009,27 +2050,27 @@ class Provisioner:
             ok("run_policy.trusted", f"{BUREAU_MCP_NAME} is a trusted fact source (its results may carry facts)")
 
         self.step("run_policy.extractor")
-        _, listed = self.cp.get(f"{base}/fact-extractors")
+        _, listed = self.cp.get(f"/v1/admin/ai-systems/{gid}/fact-extractors")
         want = rps.extractor_body()
         row = find(listing(listed, "extractors"), action=want["action"], phase=want["phase"])
         if row and rps.extractor_declared(row):
             ok("run_policy.extractor", f"{want['action']}: unchanged")
         elif row:
-            self.cp.put(f"{base}/fact-extractors/{row['id']}", want)
+            self.cp.put(f"/v1/admin/ai-systems/{gid}/fact-extractors/{row['id']}", want)
             ok("run_policy.extractor", f"{want['action']}: put back")
         else:
-            self.cp.post(f"{base}/fact-extractors", want)
+            self.cp.post(f"/v1/admin/ai-systems/{gid}/fact-extractors", want)
             ok("run_policy.extractor", f"{want['action']}: verified, applicant_id (sensitive), checked_at")
 
         self.step("run_policy.rule")
-        _, listed = self.cp.get(f"{base}/run-policies")
+        _, listed = self.cp.get(f"/v1/admin/ai-systems/{gid}/run-policies")
         row = find(listing(listed, "policies"), id=rps.POLICY_ID)
-        path = f"{base}/run-policies/{rps.POLICY_ID}"
+        path = f"/v1/admin/ai-systems/{gid}/run-policies/{rps.POLICY_ID}"
         if row and rps.policy_declared(row, "enforce"):
             ok("run_policy.rule", f"{rps.POLICY_ID}: enforce, unchanged")
             return
         if not row:
-            self.cp.post(f"{base}/run-policies", rps.policy_body("audit"))
+            self.cp.post(f"/v1/admin/ai-systems/{gid}/run-policies", rps.policy_body("audit"))
             ok("run_policy.rule", f"{rps.POLICY_ID} created in audit mode")
             audit_first = True
         else:
@@ -3173,22 +3214,40 @@ class Provisioner:
         # the fraud screener's ACTIVE contract hash (its dependency edge follows
         # it), so promoting the screener after the demo system would leave the
         # demo system config-drifted the moment setup finished.
+        # The administrator mints; the contract approver, another person,
+        # approves and promotes (four eyes). The approver is signed in only
+        # when a draft waits for a decision: a re-run whose contracts are
+        # active and unchanged touches no account.
+        approver: Optional[Client] = None
         for label, owner in (("fraud", FRAUD_OWNER), ("demo", DEMO_OWNER)):
             gid = self.ids[f"{label}_group_id"]
-            self.step(f"contract.{label}")
+            step = f"contract.{label}"
+            self.step(step)
             _, resp = self.cp.post(f"/v1/admin/ai-systems/{gid}/contracts", {}, tolerate=(409,))
             contract = resp.get("contract") if isinstance(resp, dict) and isinstance(resp.get("contract"), dict) else resp
             cid = (contract or {}).get("id") if isinstance(contract, dict) else None
             created = bool(isinstance(resp, dict) and resp.get("created"))
-            if cid:
-                if (contract or {}).get("status") not in ("approved", "promoted", "active"):
-                    self.cp.post(f"/v1/admin/contracts/{cid}/approve", {"note": f"Approved by {owner} (demo)"},
-                                 tolerate=(400, 409, 422))
-                self.cp.post(f"/v1/admin/contracts/{cid}/promote", {}, tolerate=(400, 409, 422))
-                ok(f"contract.{label}", f"v{(contract or {}).get('version')} {cid} "
-                                        f"({'minted' if created else 'unchanged'}), approved, promoted")
+            if not cid:
+                raise StepError(step, f"no contract id in the mint answer: {_short(resp, 160)}")
+            status = contract.get("status")
+            minted = "minted" if created else "unchanged"
+            if status == "active":
+                ok(step, f"v{contract.get('version')} {cid} ({minted}), already active, approved by "
+                         f"{contract.get('approved_by') or '?'}")
+            elif status == "draft":
+                if approver is None:
+                    approver = self.contract_approver()
+                self.decide_contract(approver, step, contract, owner)
+                ok(step, f"v{contract.get('version')} {cid} ({minted} by {ADMIN_USER}), approved and promoted "
+                         f"by {APPROVER_USER} (four eyes)")
             else:
-                warn(f"contract.{label}", f"no contract id in response: {_short(resp, 160)}")
+                # The latest contract for this configuration was rejected (or
+                # is no longer the latest): a person's decision, which setup
+                # does not overturn by minting the same configuration again.
+                raise StepError(step, f"contract v{contract.get('version')} {cid} is {status}"
+                                      + (f" ({contract.get('rejection_reason')})" if contract.get("rejection_reason") else "")
+                                      + ": change the configuration, or mint a new draft in the Admin Console "
+                                        "(AI Systems -> Contract), then re-run setup")
 
             self.step(f"lifecycle.{label}")
             _, life = self.cp.get(f"/v1/admin/ai-systems/{gid}/lifecycle")
@@ -3209,6 +3268,130 @@ class Provisioner:
                     raise StepError(f"lifecycle.{label}", f"HTTP {status}: {_short(resp, 300)}")
                 stage = to_stage
                 ok(f"lifecycle.{label}", f"-> {to_stage} (approved_by {owner})")
+
+    def decide_contract(self, approver: "Client", step: str, contract: Dict[str, Any], owner: str) -> None:
+        """Approve (unless already approved) and promote a draft as the
+        approver. The approver never minted it, so `403
+        self_approval_refused` cannot happen; it, like any other refusal,
+        stops setup by name. The approver's session is a Console one (a
+        password sign-in without `client_kind: cli`): the decision routes ask
+        a second-factor step-up only of a CLI session."""
+        cid = contract["id"]
+        approver.step = step
+        decisions = (
+            ("approve", f"/v1/admin/contracts/{cid}/approve",
+             {"note": f"Reviewed for {owner} (demo): approved by {APPROVER_USER}, minted by {ADMIN_USER}"}),
+            ("promote", f"/v1/admin/contracts/{cid}/promote", {}),
+        )
+        for verb, path, body in decisions:
+            if verb == "approve" and contract.get("is_approved"):
+                continue
+            status, resp = approver.post(path, body, tolerate=range(400, 600))
+            if status < 400:
+                continue
+            detail = resp.get("detail") if isinstance(resp, dict) else None
+            code = (detail.get("code") if isinstance(detail, dict) else None) or (
+                resp.get("code") if isinstance(resp, dict) else None)
+            if code == SELF_APPROVAL_REFUSED:
+                raise StepError(step, f"{verb} refused as a self-approval (HTTP {status}): the Control Plane "
+                                      f"takes {APPROVER_USER} for the minter of contract v{contract.get('version')}, "
+                                      f"which {contract.get('created_by') or '?'} minted")
+            raise StepError(step, f"{APPROVER_USER}: POST {path} -> HTTP {status}: {_short(resp, 300)}")
+
+    def contract_approver(self) -> "Client":
+        """`approver`, found or created, signed in (a Client of its own), and
+        holding ai_system_contract:approve. An existing account is used as it
+        is: its password, role and second factor are never changed."""
+        step = "contract.approver"
+        self.step(step)
+        if ADMIN_USER.strip().lower() == APPROVER_USER.lower():
+            raise StepError(step, f"setup signs in as {ADMIN_USER}, which is also APPROVER_USER: the person who "
+                                  "mints a contract may not approve it. Name another administrator in APPROVER_USER")
+        user = self._find_approver()
+        password = APPROVER_PASSWORD
+        if user is not None:
+            if not password:
+                raise StepError(step, f"admin user '{APPROVER_USER}' already exists; put its password in "
+                                      "APPROVER_PASSWORD in brutor-demo-setup/.env")
+            if not user.get("is_active", True):
+                raise StepError(step, f"admin user '{APPROVER_USER}' is deactivated: reactivate it in the Admin "
+                                      "Console, then re-run setup")
+            if user.get("totp_enabled"):
+                raise StepError(step, self._second_factor_text("has a second factor enrolled"))
+            ok(f"{step}.user", f"{APPROVER_USER} exists (id {user.get('id')}); used as it is")
+        else:
+            generated = not password
+            if generated:
+                password = generate_password()
+            status, resp = self.cp.post(ADMIN_USERS_PATH, {
+                "tenant_id": TENANT_ID,
+                "username": APPROVER_USER,
+                "email": APPROVER_EMAIL,
+                "full_name": APPROVER_FULL_NAME,
+                "password": password,
+            }, tolerate=(409,))
+            if status == 409:
+                raise StepError(step, f"creating admin user '{APPROVER_USER}' refused (HTTP 409: {_short(resp, 200)}): "
+                                      f"the user name or {APPROVER_EMAIL} is taken")
+            if not isinstance(resp, dict) or not resp.get("id"):
+                raise StepError(step, f"created but no id in the answer: {_short(resp, 200)}")
+            if generated:
+                # Written before anything else can fail: it is the only copy.
+                set_env_value(ENV_FILE, "APPROVER_PASSWORD", password)
+            ok(f"{step}.user", f"{APPROVER_USER} created (id {resp['id']}, '{APPROVER_FULL_NAME}', "
+                               f"{APPROVER_EMAIL}, role {resp.get('role_name') or 'Tenant Admin'})"
+                               + ("; its generated password was written to brutor-demo-setup/.env as "
+                                  "APPROVER_PASSWORD" if generated else "; password from APPROVER_PASSWORD"))
+        client = Client(CP_URL)
+        client.step = step
+        self._approver_sign_in(step, client, password)
+        _, me = client.get(ME_PATH)
+        held = (me or {}).get("permissions") if isinstance(me, dict) else None
+        if APPROVER_PERMISSION not in (held or []):
+            raise StepError(step, f"admin user '{APPROVER_USER}' (role {(me or {}).get('role_name') or '?'}) does not "
+                                  f"hold {APPROVER_PERMISSION}: give it a role that does (Tenant Admin holds it) "
+                                  "in the Admin Console, then re-run setup")
+        ok(step, f"{APPROVER_USER} signed in, holds {APPROVER_PERMISSION}")
+        return client
+
+    def _find_approver(self) -> Optional[dict]:
+        """The tenant's administrator named APPROVER_USER, matched without
+        regard to case as sign-in matches it, deactivated ones included."""
+        _, resp = self.cp.get(ADMIN_USERS_PATH, params={"include_inactive": "true"})
+        for row in listing(resp, "admins"):
+            if str(row.get("username") or "").lower() == APPROVER_USER.lower():
+                return row
+        return None
+
+    @staticmethod
+    def _second_factor_text(why: str) -> str:
+        return (f"admin user '{APPROVER_USER}' {why}, which setup does not hold and never works around. "
+                f"Sign in to the Admin Console as {APPROVER_USER}, approve and promote each draft contract under "
+                "AI Systems -> Contract, then re-run setup: it continues with the lifecycle")
+
+    def _approver_sign_in(self, step: str, client: "Client", password: str) -> None:
+        """Sign the approver in as any administrator signs in (a Console
+        session). A second factor owed stops setup; so does a password that
+        must be changed first (setup never changes it)."""
+        status, resp = client.post(LOGIN_PATH, {
+            "username": APPROVER_USER, "password": password, "tenant_id": TENANT_ID,
+        }, tolerate=range(400, 500))
+        resp = resp if isinstance(resp, dict) else {}
+        if status >= 400:
+            raise StepError(step, f"admin user '{APPROVER_USER}' could not sign in (HTTP {status}): check "
+                                  "APPROVER_PASSWORD in brutor-demo-setup/.env")
+        if resp.get("requires_2fa"):
+            raise StepError(step, self._second_factor_text("has a second factor enrolled"))
+        if resp.get("requires_2fa_enrollment"):
+            raise StepError(step, self._second_factor_text(
+                "must enrol a second factor (the tenant's two-factor policy requires one of administrators)"))
+        if not resp.get("access_token"):
+            raise StepError(step, f"admin user '{APPROVER_USER}': sign-in answered no session: {_short(resp, 200)}")
+        if resp.get("password_change_required"):
+            raise StepError(step, f"admin user '{APPROVER_USER}' must change its password first: sign in to the "
+                                  "Admin Console as it, change it, and put the new one in APPROVER_PASSWORD in "
+                                  "brutor-demo-setup/.env")
+        client.token = resp["access_token"]
 
     def print_gate_refusal(self, label: str, to_stage: str, resp: Any) -> None:
         """The gate refused a move: every unmet requirement, and for the
@@ -3379,6 +3562,9 @@ class Provisioner:
         print("  Compliance -> EU AI Act (obligations, transparency, oversight, incidents)")
         print("  Compliance -> Human Oversight (requested / decided by a human / lapsed tiles)")
         print("  Evidence Ledger (sealed action records per verdict)")
+        if not getattr(self, "skip_lifecycle", False):
+            print(f"\nContracts: minted by {ADMIN_USER}, approved and promoted by {APPROVER_USER} "
+                  "(separation of duty; password: APPROVER_PASSWORD in .env)")
         print(f"\nHeld decisions (every decline, every loan over 25,000 EUR) wait for a person:")
         print(f"  Admin Console -> Mission Control -> Approvals, as {ADMIN_USER}")
         print("  or: ./demo.sh approve            (list them)")
@@ -3605,7 +3791,12 @@ def dry_run(residency: bool, skip_lifecycle: bool, portal_approver: bool = False
         steps.append(("residency", "PATCH /v1/admin/tenants/current data_residency eu-west-1, eu-central-1, block_global"))
     steps.append(("14. contract_and_gate",
                   "skipped (--skip-lifecycle)" if skip_lifecycle else
-                  f"mint, approve, promote; lifecycle proposed -> approved -> active for {FRAUD_SYSTEM_NAME}, "
+                  f"mint as {ADMIN_USER}; approve and promote as {APPROVER_USER}, a second administrator "
+                  f"(separation of duty: the minter may not approve): GET {ADMIN_USERS_PATH} (case-insensitive); "
+                  f"if missing POST {ADMIN_USERS_PATH} ('{APPROVER_FULL_NAME}', {APPROVER_EMAIL}, role Tenant Admin, "
+                  f"password APPROVER_PASSWORD or generated and written to .env); POST {LOGIN_PATH} as "
+                  f"{APPROVER_USER}, GET {ME_PATH} holds {APPROVER_PERMISSION}; "
+                  f"lifecycle proposed -> approved -> active for {FRAUD_SYSTEM_NAME}, "
                   f"then {DEMO_SYSTEM_NAME} (high risk: in production it requires workload_pop, which its agent "
                   "presents with DPoP) (stop and print detail.decision.unmet, per agent and form, on 409)"))
     steps.append(("15. write_env", f"{DEMO_ENV_FILE}: BRUTOR_CREDENTIAL ({agent_credential('screening')}), "
