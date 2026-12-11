@@ -66,6 +66,13 @@ Brutor Agent Control generates one per installation and keeps it in its own
 With none of them, `setup.py`, `verify.py` and `approve.py` stop at sign-in
 with a message that names these three.
 
+The contracts are approved by a second administrator, `approver`
+(`APPROVER_USER`), never by the one who minted them. Its password is
+`APPROVER_PASSWORD` in this directory's `.env`: set it when `approver` exists
+already (created in the Admin Console, as in the Getting Started video); when it
+does not, setup creates it and, with `APPROVER_PASSWORD` empty, writes a
+generated password there.
+
 ```bash
 cd brutor-demo-setup
 cp .env.example .env            # set OPENAI_API_KEY and BRUTOR_ENV_FILE=/path/to/brutor/.env
@@ -200,7 +207,7 @@ three model calls; health readable; lifecycle `active`; an unexpired
 | 11h | Enterprise Edition only: the .NET letters agent's identity (`brutor-demo-dotnet-letters`, SPIFFE `.../dotnet-letters`), membership of the demo system, and the `write_file` grant |
 | 12 | Liveness, response policy, three continuous checks; the run data scope |
 | 13 | EU AI Act and GDPR enabled; profiles; four evidence rows with sha256 of the docs; Art 50 notice; asset sync; monthly report |
-| 14 | Contract minted, approved, promoted; lifecycle proposed to approved to active for the fraud screener, then for the demo system: it is high risk, so in production it requires proof of possession (`workload_pop`), which its agent presents with DPoP; its earlier bearer calls no longer count once the identity is bound to `pop`. A refusal prints every unmet requirement and, per agent, why each form at the required level cannot be presented (a certificate form the installation does not offer names `./docker-start.sh --with-spire --with-mtls`) |
+| 14 | Contract minted by the administrator, approved and promoted by `approver`, a second administrator (found, or created with role Tenant Admin; the minter may not approve: separation of duty, see the repository README); lifecycle proposed to approved to active for the fraud screener, then for the demo system: it is high risk, so in production it requires proof of possession (`workload_pop`), which its agent presents with DPoP; its earlier bearer calls no longer count once the identity is bound to `pop`. A refusal prints every unmet requirement and, per agent, why each form at the required level cannot be presented (a certificate form the installation does not offer names `./docker-start.sh --with-spire --with-mtls`) |
 | 15 | `.demo.env` (keys, ids, model names; each agent's credential, `BRUTOR_CREDENTIAL=dpop` and `FRAUD_BRUTOR_CREDENTIAL=mtls`; the gateway's public URL; when each binding was first set; with `--portal-approver` also the underwriter's portal credentials) |
 
 ## Runtime hooks (Enterprise Edition)

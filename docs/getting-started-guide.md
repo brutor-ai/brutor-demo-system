@@ -82,6 +82,18 @@ password from that file and nothing else. Leave `ADMIN_USER` and
 they are read first, so a value left there from another installation wins over
 the package's.
 
+The contracts the demo puts in force are approved by a second administrator,
+`approver`: the administrator who mints a contract may not approve it (separation
+of duty, `403 self_approval_refused`). If you already created `approver` (the
+Getting Started video does, for the Hello World agent), set its password too:
+
+```bash
+APPROVER_PASSWORD=...                        # the password of admin user `approver`
+```
+
+Otherwise leave it empty: setup creates `approver` and writes its generated
+password into `brutor-demo-setup/.env` as `APPROVER_PASSWORD`.
+
 The agents' image builds install their SDK, `brutor-agent-auth` 0.2.0, from
 PyPI; `sdk-wheels/README.md` shows how to build them with a wheel of your own
 instead.
@@ -167,8 +179,12 @@ that stops it. Some of the lines:
 ✓ identity_policy.demo: workload_pop, enforced, no personal keys
 ✓ data_scope: enforce, 7 rules over application, applicant (written)
 ✓ run_continuity: required_for_protected (written); enforced required_for_protected (setting), 7 protected action(s)
+✓ contract.approver.user: approver created (id ..., 'Contract Approver', approver@example.com, role Tenant Admin); its generated password was written to brutor-demo-setup/.env as APPROVER_PASSWORD
+✓ contract.approver: approver signed in, holds ai_system_contract:approve
+✓ contract.fraud: v1 ctr-... (minted by admin), approved and promoted by approver (four eyes)
+✓ lifecycle.fraud: -> approved (approved_by Erik Holm, Financial Crime)
 ✓ lifecycle.fraud: -> active (approved_by Erik Holm, Financial Crime)
-✓ contract.demo: v1 ctr-... (minted), approved, promoted
+✓ contract.demo: v1 ctr-... (minted by admin), approved and promoted by approver (four eyes)
 ✓ lifecycle.demo: -> approved (approved_by Anna Berg, Head of Credit Risk)
 ✓ lifecycle.demo: -> active (approved_by Anna Berg, Head of Credit Risk)
 ✓ write_env: .../brutor-demo-setup/.demo.env
@@ -240,6 +256,8 @@ the Admin Console shows; a handle is never logged.
 ✓ identity_policy.demo: workload_pop, enforce, personal keys refused (risk tier high)
 ✓ lifecycle: stage=active (risk tier high)
 ✓ contract: active v1, 1 version(s), drifted=False
+✓ contract.approval.demo: v1 minted by admin, approved by approver (four eyes)
+✓ contract.approval.fraud: v1 minted by admin, approved by approver (four eyes)
 ✓ approvals: 0 pending for an underwriter
 ✓ obligations: 37 (applies=31, not_applicable=6)
 ✓ evidence: 19 sealed record(s)
