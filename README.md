@@ -180,7 +180,7 @@ action, refused `428 RUN_CONTEXT_REQUIRED` without a handle (or a verified chain
 | a protected action (`applications_get`) without a handle | 428 `RUN_CONTEXT_REQUIRED` (`Brutor-Run-Context: required`, reason `protected_action`) |
 
 The details: [DESIGN.md section 5.12](DESIGN.md) and
-[docs.brutor.ai: Runs and run handles](https://docs.brutor.ai/build-an-agent/runs/).
+[docs.brutor.ai: Runs and run handles](https://docs.brutor.ai/build-demo-system-agent/runs/).
 
 ## The task, step by step
 
