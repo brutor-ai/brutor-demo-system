@@ -211,7 +211,7 @@ BINDING_BODY = {"error": {"message": "CREDENTIAL_BINDING_REQUIRED: Agent 'brutor
                                      "authenticate with a certificate; this request presented a bearer token",
                           "code": "CREDENTIAL_BINDING_REQUIRED",
                           "credential_binding": {"agent_id": "ag-1", "required": "mtls", "presented": "bearer",
-                                                 "docs_path": "/build-an-agent/identity/errors/"}}}
+                                                 "docs_path": "/build-demo-system-agent/identity/errors/"}}}
 
 
 @pytest.mark.parametrize("status,body,required,met", [
