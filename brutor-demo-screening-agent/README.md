@@ -60,7 +60,7 @@ in the gateway: a `decline` or an `amount_eur` above 25,000 answers HTTP 202
 `approval_required`. The agent then adds a note ("Held for underwriter, approval id ..."),
 persists the pending approval to `DATA_DIR/pending_approvals.json`, and closes the run
 `completed` / `application_processed.held_for_underwriter`. On a later tick, once a human approved it in the Admin Console
-(Tool Approvals), the agent re-issues the identical call with `X-Approval-Token` as a
+(Mission Control → Approvals), the agent re-issues the identical call with `X-Approval-Token` as a
 step of the held run (the approval is bound to the run that raised the hold; a token
 presented in another run is refused), step `apply_approved_decision`, closing that run
 again `completed` / `application_processed.underwriter_decision_applied`. It echoes the

@@ -125,7 +125,7 @@ agent's one-action tick and hold follow-up runs: 2 to 3 applications per tick do
 that. And every decline (unaffordable or sanctions hit) and every loan above 25,000 EUR
 is held for an underwriter; the platform reports oversight as the share of holds a
 person actually resolved, so the hold share is kept near 1.7 percent, about 6 holds a
-day, which one person answers each day (Admin Console, Mission Control, Approvals). The previous mix (16
+day, which one person answers each day (Admin Console: Mission Control → Approvals). The previous mix (16
 percent holds at 0 to 2 per interval) left most holds unanswered.
 
 Generation is deterministic. Application number `seq` is built from
