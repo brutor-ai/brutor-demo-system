@@ -455,7 +455,7 @@ differs:
   held, approved by the script as the administrator, and written; the hook
   session's run and its decisions are read back. Every line starts with `✓`
   when it worked. The scene is described in
-  [README.md](../README.md#runtime-hooks-the-agents-own-tool-enterprise-edition).
+  [Enterprise Edition scenes](enterprise-scenes.md#runtime-hooks-the-agents-own-tool-enterprise-edition).
 
 ## Which Brutor Agent Control
 
@@ -466,8 +466,9 @@ proof of possession, started with `./docker-start.sh --with-spire --with-mtls`
 
 ## More
 
-- [README.md](../README.md): what the demo shows, component by component, and
-  the EU AI Act mapping.
+- [README.md](../README.md): what the demo is, and a table of contents of the
+  deep-dive pages beside this one, the [EU AI Act mapping](eu-ai-act.md)
+  among them.
 - [brutor-demo-setup/README.md](../brutor-demo-setup/README.md): every
   `demo.sh`, `setup.py`, `verify.py` and `approve.py` option.
 - Brutor Agent Control documentation: https://docs.brutor.ai
