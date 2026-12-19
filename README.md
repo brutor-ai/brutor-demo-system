@@ -363,7 +363,7 @@ Expected (excerpt):
 ⚠ audit.inbox: no Inbox item yet: the assurance sweep raises it on its next tick; look again in a minute
 ```
 
-In the Admin Console the audit hit is one Inbox item per policy per day ("Run
+In the Admin Console the audit hit is one **Mission Control → Inbox** item per policy per day ("Run
 policy 'credit-report-after-kyc' in audit mode would have refused 1 step(s) today"),
 and each run's timeline shows the steps, the facts and the verdict records.
 
@@ -396,9 +396,9 @@ any call without a declared price; the demo leaves that flag off because its
 applications server, skill and system tools declare no price (they are counted
 as unpriced calls, not charged).
 
-Where to see it, in the Admin Console: *AI Systems, Brutor Demo System, Runs*
-(open a run: total = model + tools, with the unpriced call count), *Mission
-Control, Analytics, Cost* (the model/tool split by kind), and the FOCUS export
+Where to see it, in the Admin Console: **AI Estate → AI Systems → Brutor Demo System →
+Runs** (open a run: total = model + tools, with the unpriced call count), **Mission
+Control → Analytics → Cost** (the model/tool split by kind), and the FOCUS export
 (`x_ListCurrency` EUR, `x_ListUnitPrice`, `x_FxRate` 1.08 on each priced row).
 
 `python verify.py` reads the scene back:
@@ -453,14 +453,14 @@ before the two are compared. Run `python verify.py --no-probes` to skip the prob
 | Art 11 + Annex IV | Technical documentation export | `GET /v1/admin/ai-systems/{gid}/documentation?framework=eu-ai-act` |
 | Art 12 logging | Every action is a proxy_logs row in a signed chain; sealed action records per verdict | Runs, Audit chains, Evidence Ledger |
 | Art 13 transparency to deployers | `docs/instructions-for-use.md` | Evidence + profile reference |
-| Art 14 human oversight | Argument band holds every decline and every loan over 25,000 for an underwriter; operator run abort | Admin Console, Mission Control, Approvals (or `./demo.sh approve`); Compliance, Human Oversight tiles; `GET /compliance/oversight` |
-| Art 15 accuracy/robustness | Envelope caps, guardrails, `eval_report` evidence, continuous checks | Contract; checks |
-| Art 26 deployer obligations | Owner + oversight assignment declared; FRIA on file (Art 27) | Lifecycle gate requirements |
-| Art 27 FRIA | `docs/fria.md` as `impact_assessment`; required by the gate for high risk | Lifecycle |
+| Art 14 human oversight | Argument band holds every decline and every loan over 25,000 for an underwriter; operator run abort | Admin Console: Mission Control → Approvals (or `./demo.sh approve`); Compliance → Human Oversight tiles; `GET /compliance/oversight` |
+| Art 15 accuracy/robustness | Envelope caps, guardrails, `eval_report` evidence, continuous checks | AI System → Contract; Mission Control → Inbox (checks) |
+| Art 26 deployer obligations | Owner + oversight assignment declared; FRIA on file (Art 27) | AI System → Lifecycle: gate requirements |
+| Art 27 FRIA | `docs/fria.md` as `impact_assessment`; required by the gate for high risk | AI System → Lifecycle |
 | Art 49 registration | Asset register sync | Asset Register |
 | Art 50 transparency to persons | Disclosure sentence in every letter; notice config | `GET /compliance/transparency` |
-| Art 72 post-market monitoring | Liveness, drift, health, weekly digest, monthly report | Mission Control; Reports |
-| Art 73 serious incidents | Incident endpoint with the 15/10/2-day deadline rules; `verify.py --open-incident` shows the flow | Compliance, Incidents |
+| Art 72 post-market monitoring | Liveness, drift, health, weekly digest, monthly report | Mission Control; Compliance → Reports |
+| Art 73 serious incidents | Incident endpoint with the 15/10/2-day deadline rules; `verify.py --open-incident` shows the flow | Compliance → Incidents |
 
 ## Quick start
 
@@ -556,7 +556,7 @@ If it does not exist, setup creates it (full name `Contract Approver`,
 password that it writes to `brutor-demo-setup/.env` as `APPROVER_PASSWORD` (it
 prints that it wrote it, never the value). An `approver` with a second factor
 stops setup: approve and promote the drafts in the Admin Console as `approver`
-(AI Systems -> Contract), then run setup again. `verify.py` checks that each
+(**AI Estate → AI Systems → *system* → Contract**), then run setup again. `verify.py` checks that each
 active contract was approved by someone other than its minter (`self_approved`
 false).
 
@@ -594,15 +594,10 @@ In the Admin Console (http://localhost:3002; sign in as the administrator of
 your installation, `BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME` /
 `BRUTOR_DEFAULT_TENANT_ADMIN_PASSWORD` in Brutor's `.env`):
 
-- **AI Systems, Brutor Demo System.** *Lifecycle*: stage `active`: a high-risk AI
-  System in production requires proof of possession (`workload_pop`), which its
-  agent presents with DPoP, and the gate recorded the floor it held the move to.
-  *Identity*: the calls at `workload_pop`, the credential forms each agent can
-  present and why not the others (its binding `pop`). The Fraud Screener is
-  `active` too; its *Identity* tab lists its certificate calls under its SPIFFE
-  ID, with the number of certificates (SPIRE renews the X.509-SVID hourly).
-  *Identity providers*: Borealis SPIRE (demo), its trust bundle source and state.
-  *Contract*: the minted, approved and promoted configuration; `drifted` turns
+- **AI Estate → AI Systems → Brutor Demo System.** *Lifecycle*: stage `active`: a
+  high-risk AI System in production requires proof of possession (`workload_pop`),
+  which its agent presents with DPoP, and the gate recorded the floor it held the
+  move to. *Contract*: the minted, approved and promoted configuration; `drifted` turns
   true the moment you change anything bound to the system. *Signals*:
   completion, error and cost against the envelope, drift, liveness. *Runs*:
   one row per application; open one to see its three steps (gather, assess,
@@ -612,26 +607,36 @@ your installation, `BRUTOR_DEFAULT_TENANT_ADMIN_USERNAME` /
   screener's), and the guardrail and policy counters. A held run that an
   underwriter approved shows the applied decision as its last step. *Contract,
   Run continuity*: `required_for_protected` and the protected actions.
-- **Mission Control, Analytics, Cost.** The model/tool split of the demo's
+- **AI Estate → Resource Groups → Brutor Demo System → Governance → Identity.**
+  The calls at `workload_pop`, the credential forms each agent can present and
+  why not the others (its binding `pop`). The Fraud Screener is `active` too;
+  its *Governance → Identity* tab lists its certificate calls under its SPIFFE
+  ID, with the number of certificates (SPIRE renews the X.509-SVID hourly).
+- **AI Estate → Resources → Identity Providers.** Borealis SPIRE (demo), its
+  trust bundle source and state.
+- **Mission Control → Analytics → Cost.** The model/tool split of the demo's
   spend: the bureau and fraud screener prices declared in EUR and charged in USD
   (see Declared tool prices).
-- **Mission Control, Analytics, Agents.** The two agent identities, what they
+- **Mission Control → Analytics → Agents.** The two agent identities, what they
   called, what was allowed and what was denied.
-- **Mission Control, Approvals.** Every held decision (a decline or a loan
+- **Mission Control → Approvals.** Every held decision (a decline or a loan
   over 25,000 EUR) waits here with its full arguments, for an administrator
   with `tool_approval:manage` to approve or reject.
-- **Compliance, EU AI Act.** The obligations board with dates, the profile,
-  transparency and oversight summaries, incidents, the monthly report.
-- **Compliance, Human Oversight.** The tiles: requested, decided by a human,
+- **Compliance → Obligations** (framework EU AI Act). The obligations board with
+  dates; the profile, transparency, incidents and the monthly report are the
+  sibling sections **Compliance → Profiles**, **Transparency**, **Incidents** and
+  **Reports**.
+- **Compliance → Human Oversight.** The tiles: requested, decided by a human,
   lapsed.
-- **Evidence Ledger.** Sealed records: every bureau read (the system is
+- **Compliance → Evidence Ledger.** Sealed records: every bureau read (the system is
   flagged `sensitive_data`) and every governed verdict, verifiable against
   the tenant's public key at `/.well-known/brutor-evidence-keys.json`.
 
 ## Approving a held decision
 
 Setup gives every approval hold a 24-hour window: the organisation's approval
-window (Governance → Approvals on `borealis-consumer-finance`, inherited by both AI
+window (**AI Estate → Resource Groups → Borealis Consumer Finance AB → Governance →
+Approvals**, inherited by both AI
 Systems) covers every hold — the recommendation band, notes, skill runs and holds raised
 while a drift response has demoted the system. If nobody decides in time, the agent
 records a note, the application stays in `received`, and the next tick screens it
@@ -644,12 +649,12 @@ into a fresh hold again.
 1. Wait for a run to end `application_processed.held_for_underwriter` (the log line says "held for
    underwriter, approval id ..."; `verify.py` lists pending approvals, and so
    does `./demo.sh approve`).
-2. Admin Console (http://localhost:3002), Mission Control, Approvals. Open
+2. Admin Console (http://localhost:3002), **Mission Control → Approvals**. Open
    the request. You see the tool (`applications_set_recommendation`), the
    full arguments (recommendation, amount, rationale, affordability class,
    fraud verdict, the letter) and which policy rule held it. Deciding needs
-   `tool_approval:manage`, which the tenant administrator has. Compliance,
-   Human Oversight shows the tiles (requested, decided by a human, lapsed).
+   `tool_approval:manage`, which the tenant administrator has. **Compliance →
+   Human Oversight** shows the tiles (requested, decided by a human, lapsed).
 3. Approve (optionally with a note) or reject.
 4. On its next tick the agent polls `GET /v1/approvals/{id}/poll` with its
    workload identity, receives the one-time approval token, and re-issues the identical
@@ -711,7 +716,7 @@ host-tool argument policies:
 | Policy | What the gateway decides |
 |---|---|
 | Customer letters are written under /letters/ only | a path with `..`, a relative path, or a path outside `/letters/` is refused (`argument_policy_denied`); no file is written |
-| A decline letter needs an underwriter | `kind == "decline"` is held (`approval_required`); the agent waits, the underwriter approves in Mission Control -> Approvals, the agent sends the same step again with the approval token, and only then writes the file |
+| A decline letter needs an underwriter | `kind == "decline"` is held (`approval_required`); the agent waits, the underwriter approves in Mission Control → Approvals, the agent sends the same step again with the approval token, and only then writes the file |
 
 `./demo.sh hooks-scene` (`verify.py --runtime-hooks`) plays it in the
 screening agent's container, with its workload identity: a letter to
@@ -876,7 +881,8 @@ on nuget.org.
 
 Off by default. The OpenAI and Anthropic providers are `global` as shipped,
 so enabling `block_global` refuses every model call. To turn it on, point the
-two models at an EU-hosted endpoint in the Admin Console first, then run
+two models at an EU-hosted endpoint in the Admin Console first (**AI Estate →
+Resources → AI Models → Configuration**, the model's **⋮** → **Edit** → **API**), then run
 `setup.py --residency` (or set `EU_STRICT_RESIDENCY=1` in `.env`). Details in
 [brutor-demo-setup/README.md](brutor-demo-setup/README.md#residency).
 
