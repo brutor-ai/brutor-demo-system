@@ -115,7 +115,8 @@ but never pull one back.
 
 A background thread creates applications so the demo has a steady feed:
 
-* **3** applications at first start when the store is empty;
+* **3** applications at first start when the store is empty (tried again every 30 seconds
+  if they cannot be written, for example because the disk is full);
 * **`GENERATE_MIN_PER_INTERVAL` to `GENERATE_MAX_PER_INTERVAL`** applications (default
   2 to 3, so about 360 a day) every `GENERATE_INTERVAL_SECONDS` (default 600) after that.
 
@@ -180,7 +181,7 @@ docker exec brutor-demo-applications-mcp python -m applications_mcp.generate --c
 |---|---|---|
 | `MCP_HOST` | `0.0.0.0` | Bind address |
 | `MCP_PORT` | `3014` | Port |
-| `DATA_DIR` | `/data` | Where `applications.json` lives. If it is not writable the server falls back to `./data` |
+| `DATA_DIR` | `/data` | Where `applications.json` lives. If it is not writable the server falls back to `./data`. A damaged file is kept beside it as `applications.json.damaged-<UTC time>` |
 | `GENERATE_ENABLED` | `true` | `false` disables the background generator (tests, manual demos) |
 | `GENERATE_INTERVAL_SECONDS` | `600` | Seconds between timed batches |
 | `GENERATE_MIN_PER_INTERVAL` | `2` | Smallest timed batch |

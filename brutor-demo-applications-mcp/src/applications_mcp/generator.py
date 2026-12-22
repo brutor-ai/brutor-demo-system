@@ -66,6 +66,7 @@ DEFAULT_INTERVAL_SECONDS = 600
 DEFAULT_MIN_PER_INTERVAL = 2
 DEFAULT_MAX_PER_INTERVAL = 3
 INITIAL_BATCH_SIZE = 3
+FIRST_BATCH_RETRY_SECONDS = 30  # the timed interval (10 minutes) is long to wait for a first batch
 
 LARGE_LOAN_RATE = 0.005
 SANCTIONED_NAME_RATE = 0.005
@@ -409,10 +410,21 @@ class Generator:
             self._thread.join(timeout=timeout)
             self._thread = None
 
+    def _first_batch(self) -> bool:
+        """Fill an empty store. False when it failed and has to be tried again."""
+        try:
+            if self.store.count() == 0:
+                log.info("store is empty, generating the initial %d applications", INITIAL_BATCH_SIZE)
+                self.generate(INITIAL_BATCH_SIZE)
+        except Exception:  # noqa: BLE001 - keep the thread alive
+            log.exception("generating the initial applications failed; will retry")
+            return False
+        return True
+
     def _run(self) -> None:
-        if self.store.count() == 0:
-            log.info("store is empty, generating the initial %d applications", INITIAL_BATCH_SIZE)
-            self.generate(INITIAL_BATCH_SIZE)
+        while not self._first_batch():
+            if self._stop.wait(min(self.interval_seconds, FIRST_BATCH_RETRY_SECONDS)):
+                return
         while not self._stop.wait(self.interval_seconds):
             try:
                 self.generate(self.batch_size())

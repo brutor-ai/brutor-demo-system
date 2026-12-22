@@ -3,16 +3,22 @@
 One file, `applications.json`, holds every application plus the generator counters.
 Writes are atomic (write to a temporary file in the same directory, then `os.replace`)
 and every read-modify-write runs under a re-entrant lock so the generator thread and
-the request handlers never interleave.
+the request handlers never interleave. A change that could not be written is dropped
+from memory too, so the store never shows what the file does not hold.
+
+A file that cannot be parsed is renamed to `applications.json.damaged-<UTC time>`
+before anything is written, so it can still be repaired by hand.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
 import threading
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -68,26 +74,38 @@ class Store:
         except OSError:
             return None
 
-    def _load(self) -> dict[str, Any]:
-        self._mtime_ns = self._stat_mtime_ns()
-        if self._mtime_ns is None:
-            return _empty_state()
-        try:
-            with self.path.open("r", encoding="utf-8") as fh:
-                state = json.load(fh)
-        except (OSError, ValueError) as exc:
-            log.error("could not read %s (%s); starting with an empty store", self.path, exc)
-            return _empty_state()
+    def _load(self, current: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The state in the file. `current` is what a running store already holds: it is
+        kept when the file turns out to be damaged. A file that exists but cannot be
+        opened raises OSError: its content may be fine, so it is neither replaced nor
+        taken for an empty store."""
+        mtime_ns = self._stat_mtime_ns()
         base = _empty_state()
-        base["generator"].update(state.get("generator") or {})
-        base["applications"] = dict(state.get("applications") or {})
+        if mtime_ns is not None:
+            try:
+                with self.path.open("r", encoding="utf-8") as fh:
+                    state = json.load(fh)
+                base["generator"].update(state.get("generator") or {})
+                base["applications"] = dict(state.get("applications") or {})
+            except (ValueError, TypeError, AttributeError) as exc:  # not JSON, or not a store
+                self._set_aside(exc)
+                mtime_ns = None
+                base = current if current is not None else _empty_state()
+        self._mtime_ns = mtime_ns
         return base
 
-    def _write(self) -> None:
+    def _set_aside(self, reason: Exception) -> None:
+        """Rename a damaged file, so the next write does not replace it."""
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        damaged = self.path.with_name(f"{self.path.name}.damaged-{stamp}")
+        os.replace(self.path, damaged)
+        log.error("%s is damaged (%s); kept as %s", self.path, reason, damaged.name)
+
+    def _write(self, state: dict[str, Any]) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp")
         with tmp.open("w", encoding="utf-8") as fh:
-            json.dump(self._state, fh, indent=2, sort_keys=True)
+            json.dump(state, fh, indent=2, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self.path)
@@ -96,7 +114,7 @@ class Store:
     def _refresh(self) -> None:
         """Reload if another process (the `generate` CLI) rewrote the file."""
         if self._stat_mtime_ns() != self._mtime_ns:
-            self._state = self._load()
+            self._state = self._load(current=self._state)
 
     # ---- access ------------------------------------------------------------------------
 
@@ -105,11 +123,14 @@ class Store:
         return self._lock
 
     def mutate(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
-        """Run `fn(state)` under the lock and persist afterwards."""
+        """Run `fn(state)` under the lock and persist it. The change is kept only once it
+        is written: when `fn` or the write fails, the store stays as it was."""
         with self._lock:
             self._refresh()
-            result = fn(self._state)
-            self._write()
+            state = copy.deepcopy(self._state)
+            result = fn(state)
+            self._write(state)
+            self._state = state
             return result
 
     def snapshot(self) -> dict[str, Any]:
