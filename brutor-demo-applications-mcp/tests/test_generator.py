@@ -130,6 +130,51 @@ def test_background_thread_seeds_then_adds_batches(tmp_path):
     assert seqs == list(range(1, len(seqs) + 1))
 
 
+def test_background_thread_retries_a_failed_first_batch(tmp_path, monkeypatch):
+    import time
+
+    store = Store(tmp_path)
+    write = store._write
+    attempts = []
+
+    def failing_twice(state):
+        attempts.append(len(state["applications"]))
+        if len(attempts) <= 2:
+            raise OSError(28, "No space left on device")
+        write(state)
+
+    monkeypatch.setattr(store, "_write", failing_twice)
+    gen = Generator(store, seed=11, interval_seconds=0.05, min_per_interval=1, max_per_interval=2)
+    gen.start()
+    try:
+        deadline = time.time() + 5
+        while Store(tmp_path).count() < 4 and time.time() < deadline:
+            time.sleep(0.05)
+        assert gen._thread.is_alive()
+    finally:
+        gen.stop()
+    # Each attempt is the same first batch of 3: a failed one leaves nothing behind.
+    assert attempts[:3] == [3, 3, 3]
+    seqs = sorted(int(r["application_id"].rsplit("-", 1)[1]) for r in Store(tmp_path).all_applications())
+    assert len(seqs) >= 4
+    assert seqs == list(range(1, len(seqs) + 1))
+
+
+def test_stop_ends_a_generator_that_is_still_retrying(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+
+    def failing(state):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(store, "_write", failing)
+    gen = Generator(store, seed=11, interval_seconds=600)
+    gen.start()
+    thread = gen._thread
+    gen.stop()
+    assert not thread.is_alive()
+    assert store.count() == 0
+
+
 def _load_policy_script():
     """Import the real affordability skill script from its sibling repo (skip if absent)."""
     import importlib.util
